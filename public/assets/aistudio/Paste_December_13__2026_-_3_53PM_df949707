@@ -1,0 +1,1429 @@
+PROJECT NAME: PERSONAL AI DEVELOPER OS
+
+ULTRA MASTER BUILD SPECIFICATION
+
+1. CORE PROJECT DEFINITION
+
+Build a complete, production-quality, advanced Android-native application named:
+
+PERSONAL AI DEVELOPER OS
+
+This is a private, single-owner, autonomous AI developer workstation that combines advanced AI chat, multi-model integration, autonomous agents, developer tools, GitHub skills, plugins, MCP integrations, workflow automation, Termux integration, project management, and persistent background task execution.
+
+This must be a REAL, FUNCTIONAL application.
+
+Do not create a simple AI chatbot, a static dashboard, a mockup, or a collection of decorative buttons.
+
+Every major feature must have an actual implementation, working logic, persistent data, user interface, and appropriate error handling.
+
+2. TARGET DEVICE AND HARDWARE CONSTRAINTS
+
+Primary development and testing device:
+
+- Android 8.0 or newer.
+- 3GB RAM.
+- Approximately 1.5GB currently available RAM.
+- 32GB internal storage.
+- Approximately 2GB currently available storage.
+- Mobile-only development and usage.
+- No dedicated cloud server.
+- Personal API keys supplied by the owner.
+
+IMPORTANT:
+
+The application must be optimized for low-end Android hardware.
+
+Do not assume that the device can execute large local AI models.
+
+Use external AI APIs for model inference and execute orchestration, storage, scheduling, and lightweight tools locally.
+
+Never require a cloud server for core application operation.
+
+Optional external services may be connected by the owner.
+
+3. PRIMARY DEVELOPMENT TECHNOLOGY
+
+Use:
+
+- Kotlin.
+- Jetpack Compose.
+- Material 3.
+- Compose Navigation.
+- Compose Adaptive APIs where compatible.
+- Kotlin Coroutines.
+- StateFlow.
+- Room Database.
+- SQLite.
+- Android Foreground Services.
+- WorkManager.
+- JobScheduler.
+- OkHttp.
+- Kotlin Serialization.
+- Android Keystore.
+- Storage Access Framework.
+- Gradle Kotlin DSL.
+
+Use a modern, maintainable MVVM or Clean Architecture approach.
+
+Minimum Android compatibility: API 26.
+
+All dependencies must be checked for compatibility with Android 8.
+
+Do not use libraries that require newer Android versions without providing compatible alternatives.
+
+4. COMPLETE APPLICATION MODULE ARCHITECTURE
+
+Create the following independent modules:
+
+1. app-core
+2. design-system
+3. navigation-engine
+4. chat-engine
+5. ai-provider-engine
+6. model-router
+7. agent-engine
+8. agent-orchestrator
+9. agent-builder
+10. agent-skills-engine
+11. skill-marketplace
+12. plugin-manager
+13. mcp-client
+14. workflow-engine
+15. workflow-builder
+16. task-scheduler
+17. background-execution
+18. checkpoint-manager
+19. resource-manager
+20. thermal-manager
+21. battery-manager
+22. storage-guardian
+23. memory-engine
+24. knowledge-base
+25. project-manager
+26. file-manager
+27. developer-workspace
+28. code-editor
+29. terminal-engine
+30. termux-bridge
+31. git-integration
+32. github-integration
+33. api-manager
+34. security-manager
+35. notification-engine
+36. analytics-engine
+37. backup-manager
+38. testing-engine
+39. extension-runtime
+
+Implement modules incrementally and maintain clear interfaces between them.
+
+---
+
+5. ADVANCED AI CHAT SYSTEM
+
+Create a professional AI conversation interface with features inspired by leading AI assistants.
+
+Supported AI Providers
+
+- OpenAI.
+- Anthropic Claude.
+- Google Gemini.
+- NVIDIA API.
+- OpenRouter.
+- Custom OpenAI-compatible endpoints.
+- Other compatible API providers through adapters.
+
+Provider Management
+
+- Add API provider.
+- Edit provider.
+- Remove provider.
+- Test API connection.
+- Configure API key.
+- Configure custom endpoint.
+- Configure model identifiers.
+- Configure request parameters.
+- Configure timeout.
+- Configure token limits.
+- Configure provider-specific capabilities.
+- Track usage.
+- Track API errors.
+- Track rate limits.
+- Configure retry behavior.
+
+Never assume that every provider offers identical capabilities.
+
+Chat Interface Features
+
+- Streaming responses.
+- Markdown rendering.
+- Code syntax highlighting.
+- Code copying.
+- Code editing.
+- File attachments.
+- Image attachments.
+- PDF analysis.
+- Document analysis.
+- Voice input where supported.
+- Speech output where supported.
+- Message editing.
+- Message regeneration.
+- Message branching.
+- Conversation search.
+- Conversation folders.
+- Conversation pinning.
+- Message bookmarking.
+- Chat export.
+- Custom system instructions.
+- Multiple conversation modes.
+- Model switching.
+- Model comparison.
+- Context usage indicator.
+- Token counter.
+- API cost tracking.
+- Error recovery.
+- Conversation restoration.
+
+Advanced Chat Modes
+
+1. Normal Chat.
+2. Developer Chat.
+3. Research Mode.
+4. Coding Mode.
+5. Project Mode.
+6. Agent Mode.
+7. Planning Mode.
+8. Document Mode.
+9. Analysis Mode.
+10. Multi-Model Mode.
+
+Model Router
+
+Implement intelligent model routing.
+
+Choose a model based on:
+
+- User selection.
+- Task type.
+- Model capabilities.
+- Available API providers.
+- Context requirements.
+- API availability.
+- Rate limits.
+- Configured cost limits.
+
+Always allow the owner to override automatic selection.
+
+---
+
+6. AUTONOMOUS MULTI-AGENT SYSTEM
+
+Create a complete agent orchestration engine.
+
+Built-in Agents
+
+- Main Manager.
+- Planner.
+- Researcher.
+- Architect.
+- Developer.
+- Debugger.
+- Tester.
+- Reviewer.
+- Documentation Writer.
+- File Manager.
+- Git Manager.
+- Security Reviewer.
+- Performance Optimizer.
+- Data Analyst.
+- Project Coordinator.
+- Memory Manager.
+- Workflow Designer.
+- API Integration Agent.
+- Android Development Agent.
+- UI/UX Agent.
+
+Agent Builder
+
+Allow the owner to create unlimited agent definitions subject to device resources.
+
+Each agent must support:
+
+- Agent name.
+- Description.
+- Instructions.
+- Role.
+- Selected model.
+- Provider.
+- Available skills.
+- Available plugins.
+- Available tools.
+- Memory scope.
+- Project scope.
+- File permissions.
+- Execution priority.
+- Maximum tokens.
+- Maximum retries.
+- Time limits.
+- Resource limits.
+- Approval policy.
+- Execution history.
+
+Agent Team Builder
+
+Allow the owner to:
+
+- Create teams.
+- Assign agents.
+- Define responsibilities.
+- Set execution order.
+- Define dependencies.
+- Configure communication.
+- Configure shared project context.
+- Configure shared knowledge.
+- Monitor team activity.
+- Pause teams.
+- Resume teams.
+- Stop teams.
+
+Agent Collaboration
+
+Implement:
+
+- Agent-to-agent messaging.
+- Task delegation.
+- Subagents.
+- Result sharing.
+- Conflict detection.
+- Result verification.
+- Consensus mechanisms.
+- Parent-child task relationships.
+- Agent handoff.
+- Agent failure recovery.
+
+Use sequential execution as the default on low-memory devices.
+
+Parallel execution must be dynamically restricted by available resources.
+
+---
+
+7. GITHUB SKILLS MARKETPLACE
+
+This is a major feature.
+
+Build a professional GitHub-based Skill Discovery and Installation System.
+
+The owner must be able to discover, download, install, update, enable, disable, configure, and remove AI skills from supported public GitHub repositories.
+
+Skill Discovery
+
+Implement:
+
+- GitHub repository search.
+- Skill search.
+- Keyword search.
+- Category search.
+- Author search.
+- Repository URL import.
+- Direct SKILL.md import.
+- GitHub directory import.
+- GitHub ZIP download where appropriate.
+- Skill manifest discovery.
+- Version information.
+- License information.
+- Repository information.
+- Last update information.
+- Compatibility information.
+- Skill dependency information.
+
+Agent Skill Format
+
+Support the standard Agent Skills directory format.
+
+Example:
+
+skill-name/
+SKILL.md
+scripts/
+references/
+assets/
+
+Read and validate SKILL.md metadata.
+
+Support:
+
+- Name.
+- Description.
+- Instructions.
+- License.
+- Version.
+- Author.
+- Dependencies.
+- Scripts.
+- Reference documents.
+- Assets.
+
+Use progressive disclosure:
+
+Initially load only skill metadata and descriptions.
+
+Load the full skill instructions and related resources only when needed.
+
+Skill Management
+
+- Install Skill.
+- Uninstall Skill.
+- Update Skill.
+- Enable Skill.
+- Disable Skill.
+- Import Skill.
+- Export Skill.
+- Duplicate Skill.
+- Skill Version History.
+- Skill Dependency Manager.
+- Skill Compatibility Checker.
+- Skill Permission Manager.
+- Skill Execution Logs.
+- Skill Search.
+- Skill Favorites.
+- Skill Categories.
+- Skill Collections.
+
+Skill Security
+
+Never trust downloaded instructions or scripts automatically.
+
+Perform:
+
+- Repository verification.
+- License inspection.
+- Manifest validation.
+- Script inspection.
+- Dependency inspection.
+- Dangerous command detection.
+- Permission analysis.
+- Integrity checking.
+- User approval.
+
+Do not execute downloaded scripts automatically.
+
+Provide a review screen before installation and another permission screen before execution.
+
+---
+
+8. PLUGIN ECOSYSTEM
+
+Create a complete Plugin Manager.
+
+Plugin Sources
+
+- Official GitHub repositories.
+- Owner-provided plugin repositories.
+- Supported MCP servers.
+- Local plugin packages.
+- Compatible public plugin registries.
+- Custom API integrations.
+
+Plugin Capabilities
+
+Each plugin may expose:
+
+- Tools.
+- Resources.
+- Prompts.
+- Actions.
+- Commands.
+- Templates.
+- Workflow nodes.
+- External service connections.
+
+Plugin Manager Features
+
+- Discover Plugins.
+- Search Plugins.
+- Install Plugins.
+- Remove Plugins.
+- Enable Plugins.
+- Disable Plugins.
+- Update Plugins.
+- Configure Plugins.
+- Test Connections.
+- View Permissions.
+- View Plugin Logs.
+- Manage Dependencies.
+- Manage Versions.
+- Import/Export Plugin Configurations.
+
+Plugin Permissions
+
+Each plugin must have an explicit permission manifest.
+
+Permissions may include:
+
+- Network Access.
+- File Read.
+- File Write.
+- Project Access.
+- Terminal Access.
+- API Access.
+- Agent Invocation.
+- Workflow Invocation.
+- External Service Access.
+
+Never grant unrestricted permissions by default.
+
+---
+
+9. MODEL CONTEXT PROTOCOL INTEGRATION
+
+Implement an MCP client architecture.
+
+Support compatible MCP servers and their negotiated capabilities.
+
+Implement:
+
+- Server Discovery.
+- Server Registration.
+- Connection Management.
+- Authentication.
+- Capability Negotiation.
+- Tools Discovery.
+- Tool Invocation.
+- Resources Discovery.
+- Resource Reading.
+- Prompt Discovery.
+- Prompt Retrieval.
+- Progress Reporting.
+- Cancellation.
+- Error Handling.
+- Connection Logs.
+- Server Permissions.
+- Server Management.
+
+Provide transport adapters only where they are technically supported.
+
+Support standard JSON-RPC communication.
+
+Do not pretend that an MCP server is available if it cannot be connected.
+
+Allow the owner to add a server manually.
+
+MCP tool execution must always be subject to the configured permission system.
+
+---
+
+10. VISUAL WORKFLOW BUILDER
+
+Build a professional node-based workflow editor.
+
+Workflow Nodes
+
+- Start Node.
+- End Node.
+- AI Model Node.
+- Agent Node.
+- Subagent Node.
+- Skill Node.
+- Plugin Node.
+- MCP Tool Node.
+- User Input Node.
+- File Input Node.
+- File Output Node.
+- HTTP Request Node.
+- JSON Parser Node.
+- Python Node.
+- Shell Command Node.
+- Git Node.
+- Conditional Node.
+- Loop Node.
+- Delay Node.
+- Retry Node.
+- Approval Node.
+- Memory Node.
+- Database Node.
+- Notification Node.
+- Error Handler Node.
+
+Workflow Features
+
+- Drag and Drop.
+- Node Connections.
+- Node Configuration.
+- Node Validation.
+- Workflow Variables.
+- Conditional Branching.
+- Sequential Execution.
+- Limited Parallel Execution.
+- Loop Processing.
+- Sub-workflows.
+- Workflow Templates.
+- Workflow Versioning.
+- Workflow Import.
+- Workflow Export.
+- Execution History.
+- Debug Mode.
+- Step-by-step Execution.
+- Pause.
+- Resume.
+- Cancel.
+- Checkpoint Recovery.
+
+Workflow Visualization
+
+Display:
+
+- Active Node.
+- Completed Node.
+- Failed Node.
+- Waiting Node.
+- Execution Time.
+- Input Data.
+- Output Data.
+- Error Details.
+
+Implement actual execution logic rather than a decorative node canvas.
+
+---
+
+11. PERSISTENT BACKGROUND EXECUTION ENGINE
+
+This is a critical requirement.
+
+When the owner explicitly authorizes an agent task, it should continue running after the UI is closed whenever Android permits.
+
+Implement:
+
+- Android Foreground Service.
+- WorkManager.
+- JobScheduler.
+- Persistent task database.
+- Execution checkpoints.
+- Task state recovery.
+- Safe process management.
+- Network reconnection.
+- Automatic retry.
+- Persistent notifications.
+- User-controlled pause/resume.
+- Task cancellation.
+- Recovery after process death.
+- Battery-aware scheduling.
+- Thermal-aware scheduling.
+- RAM-aware scheduling.
+
+The service must be started while the app is in an eligible foreground state and immediately display its required notification.
+
+Never hide background execution from the owner.
+
+Task Persistence
+
+Every task must store:
+
+- Task ID.
+- Parent Task ID.
+- Agent ID.
+- Project ID.
+- Current State.
+- Input.
+- Execution Plan.
+- Current Step.
+- Checkpoint.
+- Output.
+- Error.
+- Retry Count.
+- Created Time.
+- Updated Time.
+- Permission State.
+
+Recovery
+
+When the app reopens:
+
+- Restore all active task records.
+- Detect unfinished tasks.
+- Validate checkpoints.
+- Recover safe tasks.
+- Ask for approval when required.
+- Continue execution where possible.
+
+Never claim that Android guarantees unlimited background execution.
+
+---
+
+12. INTELLIGENT RESOURCE AND THERMAL MANAGER
+
+Build a dedicated adaptive resource engine.
+
+Monitor:
+
+- Available RAM.
+- App memory usage.
+- CPU load where accessible.
+- Thermal status.
+- Battery level.
+- Battery temperature.
+- Charging state.
+- Available storage.
+- Network status.
+- Active Agent count.
+- Pending task count.
+
+Dynamic Resource Policies
+
+When RAM becomes low:
+
+- Stop scheduling new agents.
+- Pause safe background tasks.
+- Save checkpoints.
+- Release unused caches.
+- Reduce context sizes.
+- Reduce simultaneous requests.
+- Resume when resources recover.
+
+When the device becomes hot:
+
+- Reduce execution concurrency.
+- Stop nonessential CPU-intensive work.
+- Save task state.
+- Pause heavy processing.
+- Wait for thermal recovery.
+- Resume gradually.
+
+When battery becomes low:
+
+- Reduce background workload.
+- Delay nonessential work.
+- Disable unnecessary polling.
+- Prioritize important tasks.
+- Allow user-configured battery thresholds.
+
+When storage becomes low:
+
+- Clean eligible caches.
+- Rotate logs.
+- Remove temporary files.
+- Prevent large downloads.
+- Warn before approaching critical storage.
+
+Never automatically delete user projects or important task data.
+
+Thermal State Machine
+
+NORMAL
+WARM
+HOT
+CRITICAL
+RECOVERY
+
+Use Android thermal APIs where supported and provide fallback handling.
+
+Important
+
+Do not attempt to override hardware thermal protection.
+
+Do not use permanent WakeLocks.
+
+Use short, justified WakeLock periods.
+
+Release all locks after execution.
+
+---
+
+13. STORAGE GUARDIAN
+
+Build a complete storage monitoring interface.
+
+Initial targets:
+
+- Application runtime: target 150–250MB.
+- Cache: maximum 100MB.
+- Logs: maximum 50MB.
+- Temporary files: maximum 150MB.
+- App-managed data: target 300–500MB.
+- Desired free storage: at least 1GB where possible.
+
+These are design targets, not guaranteed installation sizes.
+
+Implement:
+
+- Storage Dashboard.
+- Storage Breakdown.
+- Cache Cleanup.
+- Temporary File Cleanup.
+- Log Rotation.
+- Database Cleanup.
+- Duplicate Detection.
+- Download Size Limits.
+- Project Size Monitoring.
+- Backup Size Monitoring.
+- Storage Warnings.
+- Automatic Cleanup Rules.
+
+Do not bundle large AI models, SDKs, compilers, or unnecessary runtimes.
+
+Reuse existing Termux installations where authorized.
+
+---
+
+14. TERMUX INTEGRATION BRIDGE
+
+Create an optional integration with the owner's existing Termux application.
+
+Support:
+
+- Termux detection.
+- Connection setup.
+- Permission management.
+- Python execution.
+- Bash execution.
+- Git execution.
+- Node.js execution.
+- Script execution.
+- Project directory access.
+- File exchange.
+- Command output streaming.
+- Execution logs.
+- Process status where accessible.
+- Command history.
+- Script templates.
+- Error reporting.
+- Task cancellation where supported.
+
+Allow agents to request Termux tools through a controlled tool interface.
+
+Never assume unrestricted access to Termux private directories.
+
+Never automatically execute dangerous shell commands.
+
+Require confirmation for:
+
+- Recursive deletion.
+- Package removal.
+- System modifications.
+- Unknown scripts.
+- Network downloads.
+- Permission changes.
+- Destructive Git commands.
+
+Provide a terminal UI inside the application.
+
+---
+
+15. PROFESSIONAL DEVELOPER ENVIRONMENT
+
+Implement a mobile developer workspace.
+
+Code Editor
+
+- Syntax Highlighting.
+- Line Numbers.
+- Search.
+- Replace.
+- Auto Indentation.
+- Code Formatting.
+- File Tabs.
+- Multiple File Navigation.
+- Code Selection.
+- Copy/Paste.
+- Undo/Redo.
+- Read-only Mode.
+- Diff Viewer.
+- Basic Diagnostics.
+
+Development Tools
+
+- Python.
+- Kotlin.
+- Java.
+- JavaScript.
+- TypeScript.
+- HTML.
+- CSS.
+- XML.
+- JSON.
+- YAML.
+- SQL.
+- Markdown.
+- Shell Scripts.
+
+Do not claim that a language can be compiled locally unless the required compatible runtime is actually installed.
+
+Git Workspace
+
+- Clone.
+- Fetch.
+- Pull.
+- Commit.
+- Branch.
+- Checkout.
+- Diff.
+- Status.
+- Log.
+- Merge.
+- Export Patch.
+- Repository History.
+
+GitHub API integration must support repository browsing, file access, releases, issues, and other supported operations.
+
+---
+
+16. PROJECT MANAGEMENT SYSTEM
+
+Each project must have an isolated workspace.
+
+Implement:
+
+- Create Project.
+- Import Project.
+- Open Project.
+- Archive Project.
+- Project Memory.
+- Project Instructions.
+- Project Agents.
+- Project Skills.
+- Project Plugins.
+- Project Workflows.
+- Project Files.
+- Project Tasks.
+- Project Timeline.
+- Project Activity.
+- Project Logs.
+- Project Backups.
+- Project Export.
+- Project Restore.
+
+Autonomous Project Execution
+
+The owner should be able to write:
+
+"Analyze this project, find errors, improve its architecture, implement the missing features, test the changes, and prepare the completed output."
+
+The system must:
+
+1. Inspect the authorized project.
+2. Analyze the requirements.
+3. Generate a plan.
+4. Divide the work into tasks.
+5. Assign agents.
+6. Select suitable skills.
+7. Select suitable tools.
+8. Execute the work.
+9. Save checkpoints.
+10. Review the changes.
+11. Run available tests.
+12. Fix verified issues.
+13. Generate documentation.
+14. Produce a completion report.
+
+Do not mark tasks completed without verification.
+
+---
+
+17. ADVANCED MEMORY AND KNOWLEDGE BASE
+
+Implement:
+
+- Conversation Memory.
+- Project Memory.
+- Agent Memory.
+- Workflow Memory.
+- Skill Metadata.
+- Execution History.
+- User Preferences.
+- Searchable Knowledge.
+- Document Index.
+- Memory Compression.
+- Memory Cleanup.
+- Memory Export.
+- Memory Import.
+- Memory Editing.
+- Memory Deletion.
+
+Use SQLite and lightweight local indexing.
+
+Make vector databases optional, not mandatory.
+
+Use progressive context retrieval.
+
+Do not load the entire memory database into RAM.
+
+---
+
+18. NOTIFICATION AND OWNER CONTROL CENTER
+
+Create a persistent execution control center.
+
+Display:
+
+- Currently Running Agents.
+- Queued Tasks.
+- Paused Tasks.
+- Completed Tasks.
+- Failed Tasks.
+- Current Workflow.
+- Active Project.
+- Current AI Model.
+- Resource Usage.
+- Battery Status.
+- Thermal Status.
+- Storage Status.
+
+Provide:
+
+- Pause All.
+- Resume All.
+- Stop All.
+- Pause Agent.
+- Resume Agent.
+- Stop Agent.
+- Task Approval.
+- Permission Revocation.
+- Emergency Stop.
+
+All actions must be functional.
+
+---
+
+19. PROFESSIONAL MOBILE UI DESIGN SYSTEM
+
+THIS IS ONE OF THE HIGHEST PRIORITIES.
+
+The application must look like a premium professional developer workstation.
+
+Design inspiration:
+
+- Professional terminal applications.
+- High-end developer IDEs.
+- Premium code editors.
+- Professional system monitoring tools.
+- Modern AI conversation applications.
+- Advanced automation platforms.
+
+Do not copy another application's proprietary branding or exact visual assets.
+
+Visual Style
+
+- Deep graphite background.
+- Near-black surfaces.
+- Restrained emerald accents.
+- Muted cyan highlights.
+- Subtle borders.
+- Clean typography.
+- Precise spacing.
+- High-quality icons.
+- Compact toolbars.
+- Carefully designed dialogs.
+- Minimal animations.
+- Professional technical aesthetic.
+
+STRICT UI RULES
+
+DO NOT use generic AI-generated dashboards.
+
+DO NOT create excessive glowing effects.
+
+DO NOT use random gradients.
+
+DO NOT fill every screen with cards.
+
+DO NOT create unnecessary oversized headings.
+
+DO NOT create desktop layouts squeezed into a phone.
+
+DO NOT display too many controls simultaneously.
+
+DO NOT create fake graphs or decorative statistics.
+
+DO NOT sacrifice usability for visual effects.
+
+Main Navigation
+
+Provide five primary destinations:
+
+1. Chat.
+2. Agents.
+3. Projects.
+4. Workflows.
+5. Developer Tools.
+
+Additional sections:
+
+- Skills.
+- Plugins.
+- MCP Servers.
+- Terminal.
+- Memory.
+- Settings.
+- System Monitor.
+
+Chat Screen
+
+Keep the main chat interface familiar and simple.
+
+Include:
+
+- Conversation list.
+- Model selector.
+- Chat history.
+- Message input.
+- Attachment button.
+- Voice input where supported.
+- Agent mode toggle.
+- Tool activity indicator.
+- Streaming response.
+- Stop generation button.
+
+Agent Screen
+
+Show agents as a clean list.
+
+Each agent must show:
+
+- Name.
+- Role.
+- Selected Model.
+- Current Status.
+- Current Task.
+- Resource Usage where available.
+- Last Activity.
+- Controls.
+
+Workflow Screen
+
+Provide a compact workflow list and a separate full-screen visual editor.
+
+Terminal Screen
+
+Provide:
+
+- Terminal output.
+- Command input.
+- Session selector.
+- Execution status.
+- Copy output.
+- Clear screen.
+- Safe command confirmation.
+
+---
+
+20. ADAPTIVE JETPACK COMPOSE RESPONSIVE UI
+
+Build the entire application using Jetpack Compose.
+
+The application must adapt correctly to:
+
+- Small Android phones.
+- Standard phones.
+- Large phones.
+- Landscape phone orientation.
+- Tablets.
+- Foldable devices.
+- Different screen densities.
+- Different font scales.
+- Split-screen windows where supported.
+- Different available app window sizes.
+
+Use:
+
+- Window size classes.
+- Adaptive navigation.
+- Responsive composables.
+- NavigationSuiteScaffold where compatible.
+- ListDetailPaneScaffold where appropriate.
+- LazyColumn.
+- LazyRow.
+- Adaptive Grid.
+- Constraint-aware layouts.
+- WindowInsets.
+- Proper keyboard insets.
+- Edge-to-edge support where compatible.
+
+On compact screens:
+
+- Use a single-pane layout.
+- Use bottom navigation.
+- Keep actions accessible.
+- Avoid horizontal overflow.
+
+On expanded screens:
+
+- Use navigation rail.
+- Use list-detail layouts.
+- Use multiple panes when useful.
+- Provide resizable content regions where practical.
+
+Every screen must be tested in portrait and landscape.
+
+No clipped buttons.
+
+No overlapping text.
+
+No broken navigation.
+
+No unnecessary horizontal scrolling.
+
+No fixed desktop-width elements.
+
+---
+
+21. EXTENSION AND SKILL COMPATIBILITY
+
+Build an internal compatibility framework.
+
+Each extension must declare:
+
+- Extension ID.
+- Name.
+- Version.
+- Author.
+- Description.
+- Supported application version.
+- Required permissions.
+- Dependencies.
+- Entry points.
+- Supported tools.
+- Supported agents.
+- Supported workflows.
+
+Support version pinning and rollback.
+
+Separate extension types:
+
+1. Instruction-only skills.
+2. Skills with scripts.
+3. Native plugins.
+4. MCP integrations.
+5. Workflow templates.
+6. Agent templates.
+7. Tool adapters.
+
+Do not treat every GitHub repository as an installable plugin.
+
+Provide format detection and compatibility validation.
+
+---
+
+22. SECURITY AND PRIVACY ARCHITECTURE
+
+This is a private single-owner application.
+
+Implement:
+
+- Owner-only local access.
+- Application PIN.
+- Android Keystore.
+- Encrypted API key storage.
+- Secure settings.
+- Project permission boundaries.
+- Agent permissions.
+- Plugin permissions.
+- MCP permissions.
+- Terminal permissions.
+- File access permissions.
+- Network access controls.
+- Sensitive action confirmation.
+- Activity logs.
+- Secure backups.
+
+Treat downloaded repositories, skill instructions, plugin metadata, and tool outputs as untrusted input.
+
+Protect against prompt injection and malicious instructions embedded in files or downloaded skills.
+
+Never allow an extension to silently expand its permissions.
+
+Require confirmation before sensitive or irreversible actions.
+
+---
+
+23. DATABASE DESIGN
+
+Use Room and SQLite.
+
+Create entities for:
+
+- UserSettings.
+- AIProviders.
+- AIModels.
+- Conversations.
+- Messages.
+- Projects.
+- ProjectFiles.
+- Agents.
+- AgentTeams.
+- AgentTasks.
+- TaskCheckpoints.
+- Skills.
+- SkillVersions.
+- Plugins.
+- PluginPermissions.
+- MCPServers.
+- Workflows.
+- WorkflowNodes.
+- WorkflowExecutions.
+- ToolDefinitions.
+- ToolExecutions.
+- MemoryEntries.
+- Notifications.
+- ExecutionLogs.
+- ResourceSnapshots.
+- APIUsage.
+- Backups.
+
+Use database migrations.
+
+Avoid loading large binary files into database memory.
+
+Store file metadata and references separately.
+
+Implement database backup and restore.
+
+---
+
+24. TESTING AND QUALITY ASSURANCE
+
+Create actual automated tests.
+
+Unit Tests
+
+- API Provider Tests.
+- Model Router Tests.
+- Agent Scheduler Tests.
+- Task Queue Tests.
+- Memory Tests.
+- Storage Tests.
+- Skill Parser Tests.
+- Plugin Validation Tests.
+- Workflow Tests.
+- Permission Tests.
+
+Integration Tests
+
+- API Connection.
+- Streaming Chat.
+- Agent Tool Calling.
+- File Operations.
+- Git Operations.
+- Termux Connection.
+- Background Execution.
+- Task Recovery.
+- Checkpoint Recovery.
+- Storage Cleanup.
+
+UI Tests
+
+- Navigation.
+- Chat.
+- Attachments.
+- Agent Creation.
+- Plugin Installation.
+- Skill Installation.
+- Workflow Editing.
+- Terminal.
+- Settings.
+- Portrait Layout.
+- Landscape Layout.
+
+Device Testing
+
+Test on an Android 8 device with 3GB RAM.
+
+Measure:
+
+- Cold Start Time.
+- App Memory Usage.
+- UI Frame Performance.
+- Database Size.
+- Storage Usage.
+- Battery Consumption.
+- Thermal Behavior.
+- Background Reliability.
+- Recovery Success.
+
+Never report a test as successful unless it actually ran.
+
+---
+
+25. DEVELOPMENT PRIORITIES
+
+Build the application in these stages.
+
+PHASE 1:
+Native Android foundation, Compose design system, navigation, database, API configuration.
+
+PHASE 2:
+Advanced AI chat, model management, streaming, conversation history.
+
+PHASE 3:
+Agent engine, agent builder, tool calling, task persistence.
+
+PHASE 4:
+Background execution, resource management, thermal protection, battery management.
+
+PHASE 5:
+GitHub skills marketplace, plugin system, MCP integration.
+
+PHASE 6:
+Workflow builder, agent collaboration, project orchestration.
+
+PHASE 7:
+Termux integration, terminal, code editor, Git workspace.
+
+PHASE 8:
+Memory, knowledge base, backup, security.
+
+PHASE 9:
+Advanced adaptive UI, accessibility, performance optimization.
+
+PHASE 10:
+Complete testing, bug fixing, APK generation, documentation.
+
+---
+
+26. FINAL DELIVERY REQUIREMENTS
+
+Deliver:
+
+1. Complete Android Studio project.
+2. Kotlin source code.
+3. Jetpack Compose UI.
+4. All application modules.
+5. Room database.
+6. API provider integrations.
+7. Agent engine.
+8. Agent builder.
+9. Skills manager.
+10. GitHub integration.
+11. Plugin manager.
+12. MCP client.
+13. Workflow engine.
+14. Background execution engine.
+15. Resource manager.
+16. Termux integration.
+17. Developer workspace.
+18. Security system.
+19. Automated tests.
+20. Installation APK.
+21. Build instructions.
+22. Architecture documentation.
+23. User guide.
+24. Known limitations documentation.
+
+Do not deliver only a prototype.
+
+Do not claim all modules are implemented if they are not.
+
+Maintain a feature implementation tracker with:
+
+- Planned.
+- In Development.
+- Implemented.
+- Tested.
+- Verified.
+- Blocked.
+
+Build the highest-priority modules first and keep the project compilable after each development stage.
+
+FINAL GOAL:
+
+Create the most capable, professional, resource-efficient personal AI developer workstation possible for a low-end Android device, with advanced AI conversations, customizable autonomous agents, GitHub-powered skills, plugin integrations, MCP, workflow automation, Termux connectivity, adaptive Jetpack Compose UI, persistent task execution, and intelligent hardware resource management.
+
+The application must be genuinely usable, modular, extensible, secure, and designed around the owner's mobile device rather than a cloud-first architecture.

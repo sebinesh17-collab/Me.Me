@@ -1,0 +1,6 @@
+{
+  "name": "DevOS",
+  "description": "Personal AI Developer OS — autonomous mobile AI developer workstation with multi-provider chat, agents, GitHub skills, MCP, workflows, and terminal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

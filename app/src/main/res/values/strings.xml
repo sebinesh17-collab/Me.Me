@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">DevOS</string>
+    <string name="notification_channel_agent_name">Agent Execution</string>
+    <string name="notification_channel_agent_desc">Persistent notifications for authorized background agent and workflow execution</string>
+    <string name="notification_channel_alerts_name">System &amp; Resource Alerts</string>
+    <string name="notification_channel_alerts_desc">Thermal, RAM, battery, and storage guardian alerts</string>
+</resources>
