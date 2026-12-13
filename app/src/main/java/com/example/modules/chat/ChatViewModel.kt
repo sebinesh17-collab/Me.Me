@@ -8,11 +8,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.modules.aiprovider.AIProviderClient
 import com.example.modules.aiprovider.ChatPromptMessage
 import com.example.modules.aiprovider.StreamChunk
+import com.example.modules.background.AgentExecutionService
 import com.example.modules.core.AppContainer
 import com.example.modules.core.database.AIModelEntity
 import com.example.modules.core.database.AIProviderEntity
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.MessageEntity
+import com.example.modules.core.database.ProjectEntity
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.memory.MemoryAndKnowledgeRepository
 import com.example.modules.modelrouter.ChatMode
@@ -37,6 +39,8 @@ data class ChatUiState(
     val messages: List<MessageEntity> = emptyList(),
     val providers: List<AIProviderEntity> = emptyList(),
     val models: List<AIModelEntity> = emptyList(),
+    val projects: List<ProjectEntity> = emptyList(),
+    val activeProjectId: String? = null,
     val searchQuery: String = "",
     val selectedFolder: String = "All",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
@@ -44,7 +48,9 @@ data class ChatUiState(
     val streamingBuffer: String = "",
     val secondaryStreamingBuffer: String = "",
     val lastRoutingDecision: RoutingDecision? = null,
-    val agentModeEnabled: Boolean = false,
+    val agentModeEnabled: Boolean = true,
+    val maxAgentSteps: Int = 12,
+    val agentProgress: AgentLoopLiveProgress = AgentLoopLiveProgress(),
     val toolActivityLabel: String? = null,
     val statusBanner: String? = null
 )
@@ -65,7 +71,9 @@ class ChatViewModel(
     private val _streamingBuffer = MutableStateFlow("")
     private val _secondaryStreamingBuffer = MutableStateFlow("")
     private val _lastRouting = MutableStateFlow<RoutingDecision?>(null)
-    private val _agentMode = MutableStateFlow(false)
+    private val _agentMode = MutableStateFlow(true)
+    private val _maxAgentSteps = MutableStateFlow(12)
+    private val _agentProgress = MutableStateFlow(AgentLoopLiveProgress())
     private val _toolActivity = MutableStateFlow<String?>(null)
     private val _statusBanner = MutableStateFlow<String?>(null)
 
@@ -90,6 +98,8 @@ class ChatViewModel(
             messages = if (active != null && active.id == activeId) msgs else emptyList(),
             providers = providers,
             models = models,
+            projects = emptyList(),
+            activeProjectId = container.activeProjectId.value,
             searchQuery = _searchQuery.value,
             selectedFolder = _selectedFolder.value,
             pendingAttachments = _pendingAttachments.value,
@@ -98,23 +108,46 @@ class ChatViewModel(
             secondaryStreamingBuffer = _secondaryStreamingBuffer.value,
             lastRoutingDecision = _lastRouting.value,
             agentModeEnabled = _agentMode.value,
+            maxAgentSteps = _maxAgentSteps.value,
+            agentProgress = _agentProgress.value,
             toolActivityLabel = _toolActivity.value,
             statusBanner = _statusBanner.value
         )
     }.combine(_streamingBuffer) { state, buf ->
-        state.copy(streamingBuffer = buf, isStreaming = _isStreaming.value)
-    }.combine(_pendingAttachments) { state, atts ->
         state.copy(
-            pendingAttachments = atts,
+            streamingBuffer = buf,
+            isStreaming = _isStreaming.value,
+            agentProgress = _agentProgress.value,
+            toolActivityLabel = _toolActivity.value
+        )
+    }.combine(
+        combine(
+            _pendingAttachments,
+            _agentProgress,
+            _agentMode,
+            _maxAgentSteps,
+            container.projectManager.observeProjects()
+        ) { atts, prog, agentEnabled, maxSteps, projects ->
+            Tuple5(atts, prog, agentEnabled, maxSteps, projects)
+        }
+    ) { state, extra ->
+        state.copy(
+            pendingAttachments = extra.first,
+            agentProgress = extra.second,
+            agentModeEnabled = extra.third,
+            maxAgentSteps = extra.fourth,
+            projects = extra.fifth,
+            activeProjectId = container.activeProjectId.value,
             searchQuery = _searchQuery.value,
             selectedFolder = _selectedFolder.value,
-            agentModeEnabled = _agentMode.value,
             toolActivityLabel = _toolActivity.value,
             statusBanner = _statusBanner.value,
             lastRoutingDecision = _lastRouting.value,
             secondaryStreamingBuffer = _secondaryStreamingBuffer.value
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatUiState())
+
+    private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
 
     init {
         viewModelScope.launch {
@@ -130,7 +163,7 @@ class ChatViewModel(
         _activeConversationId.value = id
     }
 
-    fun createNewConversation(mode: ChatMode = ChatMode.NORMAL, folder: String = "General") {
+    fun createNewConversation(mode: ChatMode = ChatMode.AGENT, folder: String = "General") {
         viewModelScope.launch {
             val conv = chatRepo.createConversation(
                 title = "${mode.label} Session",
@@ -138,15 +171,27 @@ class ChatViewModel(
                 folder = folder
             )
             _activeConversationId.value = conv.id
+            if (mode == ChatMode.AGENT) _agentMode.value = true
         }
     }
 
     fun updateSearchQuery(query: String) { _searchQuery.value = query }
     fun selectFolder(folder: String) { _selectedFolder.value = folder }
     fun toggleAgentMode() { _agentMode.value = !_agentMode.value }
+    fun cycleMaxAgentSteps() {
+        _maxAgentSteps.value = when (_maxAgentSteps.value) {
+            6 -> 12
+            12 -> 20
+            else -> 6
+        }
+    }
+    fun selectActiveProject(projectId: String) {
+        container.activeProjectId.value = projectId
+    }
     fun clearBanner() { _statusBanner.value = null }
 
     fun setConversationMode(conv: ConversationEntity, mode: ChatMode) {
+        if (mode == ChatMode.AGENT) _agentMode.value = true
         viewModelScope.launch {
             chatRepo.updateConversation(conv.copy(mode = mode.name, updatedAt = System.currentTimeMillis()))
         }
@@ -288,7 +333,9 @@ class ChatViewModel(
         _isStreaming.value = false
         _streamingBuffer.value = ""
         _secondaryStreamingBuffer.value = ""
+        _agentProgress.value = _agentProgress.value.copy(isRunning = false, statusLabel = "Stopped")
         _toolActivity.value = null
+        AgentExecutionService.stop(container.context)
     }
 
     private suspend fun generateAssistantResponse(
@@ -338,11 +385,11 @@ class ChatViewModel(
             "\n\nRelevant Memory:\n" + memories.joinToString("\n") { "- ${it.title}: ${it.content.take(200)}" }
         } else ""
 
+        val isAutonomousAgentRun = _agentMode.value || mode == ChatMode.AGENT
         val systemText = buildString {
             append(settings?.customSystemPrompt.orEmpty())
             append("\nMode: ${mode.label} — ${mode.systemDirective}")
             if (conv.systemInstructions.isNotBlank()) append("\nConversation Instructions: ${conv.systemInstructions}")
-            if (_agentMode.value) append("\nAgent Mode Active: break down steps and verify assumptions.")
             append(memoryBlock)
         }
 
@@ -354,12 +401,44 @@ class ChatViewModel(
                     role = when (m.role) {
                         "ASSISTANT" -> "assistant"
                         "SYSTEM" -> "system"
+                        "TOOL" -> "user"
                         else -> "user"
                     },
-                    content = m.content,
+                    content = if (m.role == "TOOL") "[Previous Tool Execution]\n${m.content}" else m.content,
                     imageBase64List = imgs
                 )
             )
+        }
+
+        if (isAutonomousAgentRun) {
+            _isStreaming.value = true
+            _streamingBuffer.value = ""
+            val activeProjId = container.activeProjectId.value
+            val activeProjName = activeProjId?.let { container.database.projectDao().getProject(it)?.name }
+            AgentExecutionService.startFromForeground(container.context, "Chat Agent Loop (${_maxAgentSteps.value} steps)")
+            try {
+                container.autonomousChatAgentLoop.runLoop(
+                    conversation = conv,
+                    provider = decision.provider,
+                    model = decision.model,
+                    initialPromptMessages = promptMessages,
+                    activeProjectName = activeProjName,
+                    maxIterations = _maxAgentSteps.value,
+                    onProgress = { progress ->
+                        _agentProgress.value = progress
+                        _toolActivity.value = progress.statusLabel
+                    },
+                    onStreamingDelta = { fullBuf ->
+                        _streamingBuffer.value = fullBuf
+                    }
+                )
+            } finally {
+                _toolActivity.value = null
+                _isStreaming.value = false
+                _streamingBuffer.value = ""
+                AgentExecutionService.stop(container.context)
+            }
+            return
         }
 
         _isStreaming.value = true

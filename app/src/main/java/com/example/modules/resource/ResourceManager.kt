@@ -84,9 +84,9 @@ class ResourcePolicyEngine(
 
         // Battery info
         val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: 100
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val batteryPct = if (scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else 100
+        val batteryPct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else 100
         val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 280) ?: 280
         val batteryTempC = tempTenths / 10f
         val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
@@ -118,12 +118,13 @@ class ResourcePolicyEngine(
         val ramFloor = settings?.ramLowThresholdMb ?: 250
         val batFloor = settings?.batteryLowThresholdPct ?: 20
         val configuredCap = settings?.maxConcurrentAgents ?: 1
+        val isLowRamMeasured = totalRamMb > 0L && (memInfo.lowMemory || availRamMb < ramFloor)
 
         val effectiveCap = when {
             resolvedThermal == ThermalState.CRITICAL || resolvedThermal == ThermalState.HOT -> 0
-            memInfo.lowMemory || availRamMb < ramFloor -> 0
+            isLowRamMeasured -> 0
             !isCharging && batteryPct < batFloor -> 0
-            totalRamMb <= 3500L -> 1 // Enforce sequential mode on <=3GB RAM devices
+            totalRamMb in 1L..3500L -> 1 // Enforce sequential mode on <=3GB RAM devices
             else -> configuredCap.coerceIn(1, 2)
         }
 
@@ -131,7 +132,7 @@ class ResourcePolicyEngine(
             resolvedThermal == ThermalState.CRITICAL -> "CRITICAL thermal state — non-essential agents paused"
             resolvedThermal == ThermalState.HOT -> "Device HOT — throttling execution"
             resolvedThermal == ThermalState.RECOVERY -> "Thermal RECOVERY — gradual resume"
-            memInfo.lowMemory || availRamMb < ramFloor -> "Low RAM (${availRamMb}MB free) — new agents gated"
+            isLowRamMeasured -> "Low RAM (${availRamMb}MB free) — new agents gated"
             !isCharging && batteryPct < batFloor -> "Battery ${batteryPct}% (< ${batFloor}%) — conserving power"
             freeStorageMb < 500L -> "Low storage (${freeStorageMb}MB free) — cleanup advised"
             else -> "Healthy (${availRamMb}MB RAM free · sequential cap $effectiveCap)"

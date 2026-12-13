@@ -7,6 +7,7 @@ import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +16,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,13 +40,19 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
@@ -53,7 +62,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -64,6 +72,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -85,8 +94,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.MessageEntity
@@ -99,14 +110,21 @@ import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.JetBrainsMono
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
     isExpandedWidth: Boolean,
     onOpenSnippetInEditor: (String, String) -> Unit,
+    onOpenProjectFile: (String?, String) -> Unit = { _, _ -> },
+    onOpenAgentsTab: () -> Unit = {},
+    onOpenWorkflowsTab: () -> Unit = {},
+    onOpenProjectsTab: () -> Unit = {},
     onOpenProviders: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -117,6 +135,7 @@ fun ChatScreen(
     var messageInput by remember { mutableStateOf("") }
     var showModeMenu by remember { mutableStateOf(false) }
     var showModelMenu by remember { mutableStateOf(false) }
+    var showProjectMenu by remember { mutableStateOf(false) }
     var showSystemPromptDialog by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
 
@@ -294,50 +313,96 @@ fun ChatScreen(
                 }
             )
 
-            // Tool Activity / Routing status strip
-            if (state.toolActivityLabel != null || state.lastRoutingDecision != null) {
-                Row(
+            // Tool Activity / Multi-Step Agent Loop progress strip
+            AnimatedVisibility(visible = state.agentProgress.isRunning || state.toolActivityLabel != null || state.lastRoutingDecision != null) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    state.toolActivityLabel?.let {
-                        StatusPill(label = it, color = EmeraldPrimary)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        state.toolActivityLabel?.let {
+                            StatusPill(label = it, color = if (state.agentProgress.isRunning) CyanAccent else EmeraldPrimary)
+                        }
+                        if (state.agentProgress.isRunning) {
+                            Text(
+                                text = "${state.agentProgress.touchedFilesCount} files · ${state.agentProgress.createdAgentsCount} agents · ${state.agentProgress.createdWorkflowsCount} wf",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldPrimary
+                            )
+                        } else {
+                            state.lastRoutingDecision?.let { decision ->
+                                Text(
+                                    text = decision.reason,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
-                    state.lastRoutingDecision?.let { decision ->
-                        Text(
-                            text = decision.reason,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    if (state.agentProgress.isRunning && state.agentProgress.maxIterations > 0) {
+                        LinearProgressIndicator(
+                            progress = {
+                                (state.agentProgress.currentIteration.toFloat() / state.agentProgress.maxIterations.toFloat()).coerceIn(0.05f, 1f)
+                            },
+                            modifier = Modifier.fillMaxWidth().height(2.dp),
+                            color = EmeraldPrimary,
+                            trackColor = MaterialTheme.colorScheme.outline
                         )
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
             }
 
             // Message Thread
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (state.messages.isEmpty() && !state.isStreaming) {
-                    EmptyWorkstationState(
-                        icon = Icons.Outlined.Forum,
-                        title = "Personal AI Developer OS",
-                        message = if (state.providers.none { it.isEnabled }) {
-                            "Configure an AI provider key (OpenAI, Anthropic, Gemini, NVIDIA, OpenRouter, or Custom) to start streaming responses."
-                        } else {
-                            "Start a conversation, attach code/documents, or toggle Agent Mode for structured reasoning."
-                        },
-                        actionLabel = if (state.providers.none { it.isEnabled }) "Configure AI Provider" else "New Session",
-                        onAction = {
-                            if (state.providers.none { it.isEnabled }) onOpenProviders()
-                            else viewModel.createNewConversation()
-                        },
-                        modifier = Modifier.align(Alignment.Center)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        EmptyWorkstationState(
+                            icon = Icons.Outlined.Forum,
+                            title = "Autonomous AI Coding Chat",
+                            message = if (state.providers.none { it.isEnabled }) {
+                                "Configure an AI provider key (OpenAI, Anthropic, Gemini, NVIDIA, OpenRouter, or Custom) to start multi-step autonomous coding."
+                            } else {
+                                "Tell AI Chat everything in one prompt: it creates projects, writes multi-file code, builds agents/tasks/workflows, runs diagnostics, and packages app builds across multiple turns."
+                            },
+                            actionLabel = if (state.providers.none { it.isEnabled }) "Configure AI Provider" else null,
+                            onAction = if (state.providers.none { it.isEnabled }) onOpenProviders else null
+                        )
+                        if (state.providers.any { it.isEnabled }) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    "Build Kotlin App + Agent + Workflow" to "Create a Kotlin Android app workspace, create a specialist developer agent and build task, create an automated build & review workflow, write clean code files, run diagnostics, commit to Git, and verify the build bundle.",
+                                    "Create Multi-Agent Team & Workflow" to "Create 2 custom coding & QA agents, assign tasks to both, build a sequential verification workflow, run it, and report results.",
+                                    "Audit & Rebuild Active Workspace" to "Inspect all files in the active project, fix any syntax or logic bugs with patch_file/write_file, run diagnostics, commit changes, and verify the app build bundle."
+                                ).forEach { (chipLabel, starterPrompt) ->
+                                    AssistChip(
+                                        onClick = { messageInput = starterPrompt },
+                                        label = { Text(chipLabel, style = MaterialTheme.typography.labelSmall) },
+                                        leadingIcon = { Icon(Icons.Outlined.SmartToy, contentDescription = null, modifier = Modifier.size(14.dp), tint = EmeraldPrimary) }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
                     LazyColumn(
                         state = listState,
@@ -346,21 +411,31 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(state.messages, key = { it.id }) { msg ->
-                            MessageBubble(
-                                message = msg,
-                                onToggleBookmark = { viewModel.toggleBookmark(msg) },
-                                onEdit = { editingMessage = msg },
-                                onSpeak = {
-                                    if (ttsReady) {
-                                        tts.language = Locale.US
-                                        tts.speak(msg.content.take(1500), TextToSpeech.QUEUE_FLUSH, null, msg.id)
-                                    }
-                                },
-                                onRegenerate = {
-                                    activeConv?.let { viewModel.regenerateLastResponse(it) }
-                                },
-                                onOpenInEditor = onOpenSnippetInEditor
-                            )
+                            if (msg.role == "TOOL") {
+                                ToolStepExecutionCard(
+                                    message = msg,
+                                    onOpenFile = onOpenProjectFile,
+                                    onOpenAgents = onOpenAgentsTab,
+                                    onOpenWorkflows = onOpenWorkflowsTab,
+                                    onOpenProjects = onOpenProjectsTab
+                                )
+                            } else {
+                                MessageBubble(
+                                    message = msg,
+                                    onToggleBookmark = { viewModel.toggleBookmark(msg) },
+                                    onEdit = { editingMessage = msg },
+                                    onSpeak = {
+                                        if (ttsReady) {
+                                            tts.language = Locale.US
+                                            tts.speak(msg.content.take(1500), TextToSpeech.QUEUE_FLUSH, null, msg.id)
+                                        }
+                                    },
+                                    onRegenerate = {
+                                        activeConv?.let { viewModel.regenerateLastResponse(it) }
+                                    },
+                                    onOpenInEditor = onOpenSnippetInEditor
+                                )
+                            }
                         }
                         if (state.isStreaming && state.streamingBuffer.isNotEmpty()) {
                             item("streaming_live") {
@@ -433,17 +508,60 @@ fun ChatScreen(
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilterChip(
                             selected = state.agentModeEnabled,
                             onClick = viewModel::toggleAgentMode,
-                            label = { Text("Agent Mode", style = MaterialTheme.typography.labelSmall) },
+                            label = { Text(if (state.agentModeEnabled) "Agent Loop ON" else "Agent Loop OFF", style = MaterialTheme.typography.labelSmall) },
                             leadingIcon = { Icon(Icons.Outlined.SmartToy, contentDescription = null, modifier = Modifier.size(16.dp)) },
                             modifier = Modifier.testTag("chat_agent_mode_toggle")
                         )
+                        if (state.agentModeEnabled) {
+                            AssistChip(
+                                onClick = viewModel::cycleMaxAgentSteps,
+                                label = { Text("${state.maxAgentSteps} steps", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("chat_agent_steps_button")
+                            )
+                        }
+                        Box {
+                            val activeProj = state.projects.firstOrNull { it.id == state.activeProjectId }
+                            AssistChip(
+                                onClick = { showProjectMenu = true },
+                                label = {
+                                    Text(
+                                        activeProj?.name ?: "Auto Project",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                modifier = Modifier.testTag("chat_project_selector")
+                            )
+                            DropdownMenu(expanded = showProjectMenu, onDismissRequest = { showProjectMenu = false }) {
+                                state.projects.forEach { proj ->
+                                    DropdownMenuItem(
+                                        text = { Text("${proj.name} (${proj.primaryLanguage})") },
+                                        onClick = {
+                                            viewModel.selectActiveProject(proj.id)
+                                            showProjectMenu = false
+                                        }
+                                    )
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Manage Projects...") },
+                                    onClick = {
+                                        showProjectMenu = false
+                                        onOpenProjectsTab()
+                                    }
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -479,7 +597,12 @@ fun ChatScreen(
                         OutlinedTextField(
                             value = messageInput,
                             onValueChange = { messageInput = it },
-                            placeholder = { Text("Ask DevOS, inspect code, or run an agent task...") },
+                            placeholder = {
+                                Text(
+                                    if (state.agentModeEnabled) "Tell AI what to code, create agents/tasks/workflows, and verify..."
+                                    else "Ask DevOS or inspect code..."
+                                )
+                            },
                             maxLines = 5,
                             modifier = Modifier.weight(1f).testTag("chat_message_input")
                         )
@@ -768,3 +891,170 @@ private fun MessageBubble(
         }
     }
 }
+
+private val toolTraceJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ToolStepExecutionCard(
+    message: MessageEntity,
+    onOpenFile: (String?, String) -> Unit,
+    onOpenAgents: () -> Unit,
+    onOpenWorkflows: () -> Unit,
+    onOpenProjects: () -> Unit
+) {
+    val traces = remember(message.toolCallsJson) {
+        runCatching {
+            toolTraceJson.decodeFromString<List<AgentToolTrace>>(message.toolCallsJson)
+        }.getOrDefault(emptyList())
+    }
+    var expanded by remember(message.id) { mutableStateOf(true) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .border(1.dp, EmeraldPrimary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+            .padding(10.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPill(
+                    label = message.modelLabel ?: "AGENT STEP",
+                    color = EmeraldPrimary
+                )
+                Text(
+                    text = "${traces.size.coerceAtLeast(1)} tool action(s)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = if (expanded) "Collapse step log" else "Expand step log",
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (traces.isEmpty()) {
+                    Text(
+                        text = message.content,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMono),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                } else {
+                    traces.forEach { trace ->
+                        val ok = trace.status == "SUCCESS"
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    StatusPill(
+                                        label = trace.toolName,
+                                        color = if (ok) CyanAccent else CoralError
+                                    )
+                                    if (trace.argsSummary.isNotBlank()) {
+                                        Text(
+                                            text = trace.argsSummary,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${trace.durationMs}ms",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Text(
+                                text = trace.outputSummary.take(420),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = JetBrainsMono,
+                                    fontWeight = FontWeight.Normal,
+                                    lineHeight = 16.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            if (trace.filePath != null || trace.agentId != null || trace.workflowId != null || trace.bundlePath != null || trace.projectId != null) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (!trace.filePath.isNullOrBlank() && trace.toolName in listOf("write_file", "patch_file", "read_file")) {
+                                        AssistChip(
+                                            onClick = { onOpenFile(trace.projectId, trace.filePath) },
+                                            label = { Text("Open ${trace.filePath}", style = MaterialTheme.typography.labelSmall) },
+                                            leadingIcon = { Icon(Icons.Outlined.Code, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                        )
+                                    }
+                                    if (trace.agentId != null || trace.taskId != null) {
+                                        AssistChip(
+                                            onClick = onOpenAgents,
+                                            label = { Text("View Agents & Tasks", style = MaterialTheme.typography.labelSmall) },
+                                            leadingIcon = { Icon(Icons.Outlined.SmartToy, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                        )
+                                    }
+                                    if (trace.workflowId != null) {
+                                        AssistChip(
+                                            onClick = onOpenWorkflows,
+                                            label = { Text("Open Workflow", style = MaterialTheme.typography.labelSmall) },
+                                            leadingIcon = { Icon(Icons.Outlined.AccountTree, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                        )
+                                    }
+                                    if (trace.bundlePath != null || trace.toolName == "create_project") {
+                                        AssistChip(
+                                            onClick = onOpenProjects,
+                                            label = {
+                                                Text(
+                                                    if (trace.bundlePath != null) "Build Bundle Ready" else "Open Project",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            },
+                                            leadingIcon = { Icon(Icons.Outlined.Build, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

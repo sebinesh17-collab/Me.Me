@@ -247,6 +247,20 @@ private fun ProjectDetailPane(
                 Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                 Text("Run Autonomous Project Execution")
             }
+            if (!project.lastAutonomousReport.isNullOrBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Latest Build & Verification Report:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldPrimary
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = project.lastAutonomousReport,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         SectionLabel(

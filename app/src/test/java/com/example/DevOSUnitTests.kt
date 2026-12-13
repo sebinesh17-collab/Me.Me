@@ -3,6 +3,7 @@ package com.example
 import com.example.modules.agent.BuiltInAgents
 import com.example.modules.chat.MarkdownBlockParser
 import com.example.modules.chat.MarkdownSegment
+import com.example.modules.chat.ToolCallParser
 import com.example.modules.codeeditor.CodeEditorEngine
 import com.example.modules.core.FeatureImplementationTracker
 import com.example.modules.core.database.AIModelEntity
@@ -100,6 +101,25 @@ class DevOSUnitTests {
         assertEquals(3, segments.size)
         assertTrue(segments[1] is MarkdownSegment.Code)
         assertEquals("kotlin", (segments[1] as MarkdownSegment.Code).language)
+    }
+
+    @Test
+    fun `tool call parser extracts multiple fenced tool calls and preserves narrative`() {
+        val raw = """
+            I will create the project and write Main.kt first.
+            ```tool_call
+            {"tool": "create_project", "args": {"name": "CalcApp", "primaryLanguage": "Kotlin"}}
+            ```
+            ```tool_call
+            [{"tool": "write_file", "args": {"path": "Main.kt", "content": "fun main() {}"}}, {"tool": "git_commit", "args": {"message": "init"}}]
+            ```
+        """.trimIndent()
+        val (narrative, calls) = ToolCallParser.extractCalls(raw)
+        assertTrue(narrative.contains("create the project"))
+        assertEquals(3, calls.size)
+        assertEquals("create_project", calls[0].tool)
+        assertEquals("write_file", calls[1].tool)
+        assertEquals("git_commit", calls[2].tool)
     }
 
     @Test

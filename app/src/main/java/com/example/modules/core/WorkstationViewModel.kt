@@ -123,8 +123,7 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
 
     // Active Project & Files
-    private val _selectedProjectId = MutableStateFlow<String?>(null)
-    val selectedProjectId: StateFlow<String?> = _selectedProjectId.asStateFlow()
+    val selectedProjectId: StateFlow<String?> = container.activeProjectId.asStateFlow()
 
     private val _activeProjectFiles = MutableStateFlow<List<ProjectFileEntity>>(emptyList())
     val activeProjectFiles: StateFlow<List<ProjectFileEntity>> = _activeProjectFiles.asStateFlow()
@@ -200,8 +199,25 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
         }
         viewModelScope.launch {
             projects.collect { list ->
-                if (_selectedProjectId.value == null && list.isNotEmpty()) {
+                val activeId = container.activeProjectId.value
+                if (activeId == null && list.isNotEmpty()) {
                     selectProject(list.first())
+                } else if (activeId != null) {
+                    list.firstOrNull { it.id == activeId }?.let { proj ->
+                        _activeProjectFiles.value = container.projectManager.reindexProjectFiles(proj)
+                        refreshGitState(proj)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            container.activeProjectId.collect { id ->
+                if (id != null) {
+                    val proj = container.database.projectDao().getProject(id)
+                    if (proj != null) {
+                        _activeProjectFiles.value = container.projectManager.reindexProjectFiles(proj)
+                        refreshGitState(proj)
+                    }
                 }
             }
         }
@@ -333,7 +349,7 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     // --- Agents & Teams ---
     fun runAgentTask(agent: AgentEntity, title: String, input: String) {
         AgentExecutionService.startFromForeground(container.context, "${agent.name}: $title")
-        container.agentOrchestrator.enqueueAndRunTask(agent, title, input, projectId = _selectedProjectId.value)
+        container.agentOrchestrator.enqueueAndRunTask(agent, title, input, projectId = container.activeProjectId.value)
         _toastMessage.value = "Started ${agent.name}"
     }
 
@@ -355,7 +371,7 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
                 name = name.trim(),
                 description = description.trim(),
                 agentIdsOrderedJson = JSONArray(orderedAgentIds).toString(),
-                sharedProjectId = _selectedProjectId.value
+                sharedProjectId = container.activeProjectId.value
             )
             container.agentOrchestrator.saveTeam(team)
         }
@@ -411,7 +427,7 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun selectProject(project: ProjectEntity) {
-        _selectedProjectId.value = project.id
+        container.activeProjectId.value = project.id
         viewModelScope.launch {
             val files = container.projectManager.reindexProjectFiles(project)
             _activeProjectFiles.value = files
@@ -426,12 +442,12 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     fun deleteProject(project: ProjectEntity) {
         viewModelScope.launch {
             container.projectManager.deleteProject(project)
-            if (_selectedProjectId.value == project.id) _selectedProjectId.value = null
+            if (container.activeProjectId.value == project.id) container.activeProjectId.value = null
         }
     }
 
     fun importFileIntoActiveProject(uri: Uri) {
-        val project = projects.value.firstOrNull { it.id == _selectedProjectId.value } ?: return
+        val project = projects.value.firstOrNull { it.id == container.activeProjectId.value } ?: return
         viewModelScope.launch {
             val name = container.projectManager.importFileFromUri(project, container.context.contentResolver, uri)
             if (name != null) {
@@ -458,6 +474,18 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     }
 
     // --- Code Editor ---
+    fun openFileInProject(projectId: String?, relativePath: String) {
+        viewModelScope.launch {
+            val proj = if (!projectId.isNullOrBlank()) {
+                container.database.projectDao().getProject(projectId)
+            } else {
+                projects.value.firstOrNull { it.id == container.activeProjectId.value } ?: projects.value.firstOrNull()
+            } ?: return@launch
+            container.activeProjectId.value = proj.id
+            openFileInEditor(proj, relativePath)
+        }
+    }
+
     fun openFileInEditor(project: ProjectEntity, relativePath: String) {
         viewModelScope.launch {
             val existingIdx = _editorTabs.value.indexOfFirst { it.relativePath == relativePath }
@@ -552,7 +580,7 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
 
     fun saveActiveTab() {
         val tab = _editorTabs.value.getOrNull(_activeTabIdx.value) ?: return
-        val project = projects.value.firstOrNull { it.id == _selectedProjectId.value } ?: return
+        val project = projects.value.firstOrNull { it.id == container.activeProjectId.value } ?: return
         viewModelScope.launch {
             container.projectManager.writeFile(project, tab.relativePath, tab.content)
             val list = _editorTabs.value.toMutableList()
@@ -585,7 +613,7 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
                 val res = container.termuxBridge.dispatchToTermux(clean, authorized)
                 _terminalOutput.value += (res.getOrNull() ?: "Error: ${res.exceptionOrNull()?.message}") + "\n"
             } else {
-                val root = projects.value.firstOrNull { it.id == _selectedProjectId.value }?.let { File(it.rootPath) }
+                val root = projects.value.firstOrNull { it.id == container.activeProjectId.value }?.let { File(it.rootPath) }
                     ?: container.projectManager.projectsRootDir
                 val res = container.terminalEngine.executeLocalCommand(clean, root)
                 if (res.clearRequested) _terminalOutput.value = ""
@@ -605,14 +633,14 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun commitWorkspace(message: String) {
-        val project = projects.value.firstOrNull { it.id == _selectedProjectId.value } ?: return
+        val project = projects.value.firstOrNull { it.id == container.activeProjectId.value } ?: return
         val rec = container.gitEngine.commit(File(project.rootPath), message)
         refreshGitState(project)
         _toastMessage.value = "Committed ${rec.id}: ${rec.message}"
     }
 
     fun checkoutOrCreateBranch(name: String) {
-        val project = projects.value.firstOrNull { it.id == _selectedProjectId.value } ?: return
+        val project = projects.value.firstOrNull { it.id == container.activeProjectId.value } ?: return
         val branch = container.gitEngine.createOrCheckoutBranch(File(project.rootPath), name)
         viewModelScope.launch {
             container.database.projectDao().upsertProject(project.copy(gitBranch = branch))
@@ -800,13 +828,13 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     // --- Memory, Storage & Backup ---
     fun addMemory(scope: String, title: String, content: String) {
         viewModelScope.launch {
-            container.memoryRepository.saveMemory(scope, _selectedProjectId.value ?: "global", title, content)
+            container.memoryRepository.saveMemory(scope, container.activeProjectId.value ?: "global", title, content)
         }
     }
 
     fun compressProjectMemories() {
         viewModelScope.launch {
-            val count = container.memoryRepository.compressScopeMemories("PROJECT", _selectedProjectId.value ?: "global")
+            val count = container.memoryRepository.compressScopeMemories("PROJECT", container.activeProjectId.value ?: "global")
             _toastMessage.value = if (count > 0) "Compressed $count memories" else "Need 3+ uncompressed entries"
         }
     }

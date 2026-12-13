@@ -302,6 +302,14 @@ fun DevOSAppRoot(
                                     devToolsInitialTab = 0
                                     navigatePrimary(PrimaryTab.DEVTOOLS)
                                 },
+                                onOpenProjectFile = { projectId, relPath ->
+                                    workstationViewModel.openFileInProject(projectId, relPath)
+                                    devToolsInitialTab = 0
+                                    navigatePrimary(PrimaryTab.DEVTOOLS)
+                                },
+                                onOpenAgentsTab = { navigatePrimary(PrimaryTab.AGENTS) },
+                                onOpenWorkflowsTab = { navigatePrimary(PrimaryTab.WORKFLOWS) },
+                                onOpenProjectsTab = { navigatePrimary(PrimaryTab.PROJECTS) },
                                 onOpenProviders = { openSecondary("SETTINGS") }
                             )
                         }

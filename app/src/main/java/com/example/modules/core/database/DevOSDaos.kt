@@ -236,6 +236,9 @@ interface WorkflowDao {
     @Query("SELECT * FROM workflows WHERE id = :id")
     suspend fun getWorkflow(id: String): WorkflowEntity?
 
+    @Query("SELECT * FROM workflows WHERE LOWER(name) = LOWER(:name) LIMIT 1")
+    suspend fun getWorkflowByName(name: String): WorkflowEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertWorkflow(workflow: WorkflowEntity)
 

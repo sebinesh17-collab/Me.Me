@@ -6,7 +6,9 @@ import com.example.modules.aiprovider.AIProviderClient
 import com.example.modules.analytics.AnalyticsRepository
 import com.example.modules.background.NotificationChannels
 import com.example.modules.background.TaskRecoveryWorker
+import com.example.modules.chat.AutonomousChatAgentLoop
 import com.example.modules.chat.ChatRepository
+import com.example.modules.chat.ChatToolExecutor
 import com.example.modules.core.database.DevOSDatabase
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.git.GitHubApiClient
@@ -29,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -36,6 +39,7 @@ import java.util.concurrent.TimeUnit
 class AppContainer(val context: Context) {
     val database: DevOSDatabase = DevOSDatabase.build(context)
     val cryptoManager = KeystoreCryptoManager()
+    val activeProjectId = MutableStateFlow<String?>(null)
 
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -90,6 +94,34 @@ class AppContainer(val context: Context) {
         extensionDao = database.extensionDao(),
         workflowDao = database.workflowDao(),
         telemetryDao = database.memoryAndTelemetryDao()
+    )
+
+    val chatToolExecutor = ChatToolExecutor(
+        context = context,
+        activeProjectIdFlow = activeProjectId,
+        projectDao = database.projectDao(),
+        projectManager = projectManager,
+        agentDao = database.agentDao(),
+        agentOrchestrator = agentOrchestrator,
+        workflowDao = database.workflowDao(),
+        workflowEngine = workflowEngine,
+        gitEngine = gitEngine,
+        terminalEngine = terminalEngine,
+        termuxBridge = termuxBridge,
+        memoryRepo = memoryRepository,
+        extensionDao = database.extensionDao(),
+        settingsDao = database.settingsDao(),
+        telemetryDao = database.memoryAndTelemetryDao()
+    )
+
+    val autonomousChatAgentLoop = AutonomousChatAgentLoop(
+        aiClient = aiProviderClient,
+        chatDao = database.chatDao(),
+        providerDao = database.aiProviderDao(),
+        telemetryDao = database.memoryAndTelemetryDao(),
+        resourcePolicyEngine = resourcePolicyEngine,
+        agentOrchestrator = agentOrchestrator,
+        toolExecutor = chatToolExecutor
     )
 
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
