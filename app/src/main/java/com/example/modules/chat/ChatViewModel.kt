@@ -12,15 +12,20 @@ import com.example.modules.background.AgentExecutionService
 import com.example.modules.core.AppContainer
 import com.example.modules.core.database.AIModelEntity
 import com.example.modules.core.database.AIProviderEntity
+import com.example.modules.core.database.AgentTaskEntity
+import com.example.modules.core.database.CloudWorkspaceEntity
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.MessageEntity
 import com.example.modules.core.database.ProjectEntity
+import com.example.modules.core.database.ProjectMemoryProfileEntity
 import com.example.modules.core.database.UserSettingsEntity
+import com.example.modules.core.database.WorkflowEntity
 import com.example.modules.memory.MemoryAndKnowledgeRepository
 import com.example.modules.modelrouter.ChatMode
 import com.example.modules.modelrouter.ModelRouter
 import com.example.modules.modelrouter.RoutingDecision
 import com.example.modules.modelrouter.RoutingRequest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -41,6 +46,7 @@ data class ChatUiState(
     val models: List<AIModelEntity> = emptyList(),
     val projects: List<ProjectEntity> = emptyList(),
     val activeProjectId: String? = null,
+    val activeProjectMemory: ProjectMemoryProfileEntity? = null,
     val searchQuery: String = "",
     val selectedFolder: String = "All",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
@@ -51,6 +57,11 @@ data class ChatUiState(
     val agentModeEnabled: Boolean = true,
     val maxAgentSteps: Int = 12,
     val agentProgress: AgentLoopLiveProgress = AgentLoopLiveProgress(),
+    val pendingApproval: PendingToolApproval? = null,
+    val unfinishedTasksCount: Int = 0,
+    val runningTasksCount: Int = 0,
+    val workflows: List<WorkflowEntity> = emptyList(),
+    val cloudWorkspaces: List<CloudWorkspaceEntity> = emptyList(),
     val toolActivityLabel: String? = null,
     val statusBanner: String? = null
 )
@@ -74,14 +85,26 @@ class ChatViewModel(
     private val _agentMode = MutableStateFlow(true)
     private val _maxAgentSteps = MutableStateFlow(12)
     private val _agentProgress = MutableStateFlow(AgentLoopLiveProgress())
+    private val _pendingApproval = MutableStateFlow<PendingToolApproval?>(null)
     private val _toolActivity = MutableStateFlow<String?>(null)
     private val _statusBanner = MutableStateFlow<String?>(null)
 
+    private var approvalDeferred: CompletableDeferred<Boolean>? = null
     private var activeGenerationJob: Job? = null
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val activeMessagesFlow = _activeConversationId.flatMapLatest { id ->
         if (id == null) flowOf(emptyList()) else chatRepo.observeMessages(id)
+    }
+
+    private val controlMetaFlow = combine(
+        container.agentOrchestrator.observeTasks(),
+        container.workflowEngine.observeWorkflows(),
+        container.cloudWorkspaceManager.observeWorkspaces(),
+        container.database.memoryAndTelemetryDao().observeProjectMemoryProfiles(),
+        _pendingApproval
+    ) { tasks, workflows, clouds, profiles, approval ->
+        ControlMeta(tasks, workflows, clouds, profiles, approval)
     }
 
     val uiState: StateFlow<ChatUiState> = combine(
@@ -145,9 +168,28 @@ class ChatViewModel(
             lastRoutingDecision = _lastRouting.value,
             secondaryStreamingBuffer = _secondaryStreamingBuffer.value
         )
+    }.combine(controlMetaFlow) { state, meta ->
+        val unfinished = meta.tasks.count { it.status in listOf("PAUSED", "QUEUED", "AWAITING_APPROVAL") }
+        val running = meta.tasks.count { it.status == "RUNNING" }
+        val activeMem = state.activeProjectId?.let { pid -> meta.profiles.firstOrNull { it.projectId == pid } }
+        state.copy(
+            pendingApproval = meta.approval,
+            unfinishedTasksCount = unfinished,
+            runningTasksCount = running,
+            workflows = meta.workflows,
+            cloudWorkspaces = meta.clouds,
+            activeProjectMemory = activeMem
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatUiState())
 
     private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
+    private data class ControlMeta(
+        val tasks: List<AgentTaskEntity>,
+        val workflows: List<WorkflowEntity>,
+        val clouds: List<CloudWorkspaceEntity>,
+        val profiles: List<ProjectMemoryProfileEntity>,
+        val approval: PendingToolApproval?
+    )
 
     init {
         viewModelScope.launch {
@@ -189,6 +231,55 @@ class ChatViewModel(
         container.activeProjectId.value = projectId
     }
     fun clearBanner() { _statusBanner.value = null }
+
+    fun approvePendingTool(approved: Boolean) {
+        _pendingApproval.value = null
+        approvalDeferred?.complete(approved)
+        approvalDeferred = null
+    }
+
+    fun pauseAllAgents() {
+        viewModelScope.launch {
+            container.agentOrchestrator.pauseAll()
+            AgentExecutionService.stop(container.context)
+            _statusBanner.value = "Paused all running tasks."
+        }
+    }
+
+    fun resumeUnfinishedTasks() {
+        AgentExecutionService.startFromForeground(container.context, "Resuming unfinished tasks")
+        viewModelScope.launch {
+            val count = container.agentOrchestrator.resumeSafeTasks()
+            _statusBanner.value = "Resumed $count unfinished task(s)."
+        }
+    }
+
+    fun continueLastInterruptedTask() {
+        resumeUnfinishedTasks()
+        sendMessage("Continue executing any unfinished or paused development tasks on the active project, run diagnostics, and report completion.")
+    }
+
+    fun triggerWorkflow(workflow: WorkflowEntity) {
+        viewModelScope.launch {
+            _statusBanner.value = "Running workflow '${workflow.name}'..."
+            val exec = container.workflowEngine.executeWorkflow(workflow)
+            _statusBanner.value = "Workflow '${workflow.name}' -> ${exec.status}"
+        }
+    }
+
+    fun syncActiveProjectToCloud() {
+        val pid = container.activeProjectId.value ?: return
+        viewModelScope.launch {
+            val ws = container.cloudWorkspaceManager.getPrimaryWorkspace()
+            val proj = container.database.projectDao().getProject(pid)
+            if (ws == null || proj == null) {
+                _statusBanner.value = "Configure a Cloud Workspace in DevTools -> Cloud first."
+                return@launch
+            }
+            val res = container.cloudWorkspaceManager.syncProjectFiles(ws, proj)
+            _statusBanner.value = if (res.success) "Synced '${proj.name}' to ${ws.name}" else "Cloud sync error: ${res.output.take(80)}"
+        }
+    }
 
     fun setConversationMode(conv: ConversationEntity, mode: ChatMode) {
         if (mode == ChatMode.AGENT) _agentMode.value = true
@@ -313,6 +404,9 @@ class ChatViewModel(
     }
 
     fun stopGeneration() {
+        approvalDeferred?.complete(false)
+        approvalDeferred = null
+        _pendingApproval.value = null
         activeGenerationJob?.cancel()
         activeGenerationJob = null
         val partial = _streamingBuffer.value
@@ -414,7 +508,10 @@ class ChatViewModel(
             _isStreaming.value = true
             _streamingBuffer.value = ""
             val activeProjId = container.activeProjectId.value
-            val activeProjName = activeProjId?.let { container.database.projectDao().getProject(it)?.name }
+            val activeProj = activeProjId?.let { container.database.projectDao().getProject(it) }
+            if (activeProj != null) {
+                runCatching { container.projectManager.analyzeAndIndexProjectMemory(activeProj) }
+            }
             AgentExecutionService.startFromForeground(container.context, "Chat Agent Loop (${_maxAgentSteps.value} steps)")
             try {
                 container.autonomousChatAgentLoop.runLoop(
@@ -422,8 +519,19 @@ class ChatViewModel(
                     provider = decision.provider,
                     model = decision.model,
                     initialPromptMessages = promptMessages,
-                    activeProjectName = activeProjName,
+                    activeProjectName = activeProj?.name,
                     maxIterations = _maxAgentSteps.value,
+                    requestApproval = { approval ->
+                        val deferred = CompletableDeferred<Boolean>()
+                        approvalDeferred = deferred
+                        _pendingApproval.value = approval
+                        try {
+                            deferred.await()
+                        } finally {
+                            _pendingApproval.value = null
+                            approvalDeferred = null
+                        }
+                    },
                     onProgress = { progress ->
                         _agentProgress.value = progress
                         _toolActivity.value = progress.statusLabel
@@ -433,6 +541,9 @@ class ChatViewModel(
                     }
                 )
             } finally {
+                _pendingApproval.value = null
+                approvalDeferred?.cancel()
+                approvalDeferred = null
                 _toolActivity.value = null
                 _isStreaming.value = false
                 _streamingBuffer.value = ""
@@ -443,37 +554,56 @@ class ChatViewModel(
 
         _isStreaming.value = true
         _streamingBuffer.value = ""
-        _toolActivity.value = "${decision.model.displayName} streaming..."
+        val chain = router.selectModelChain(
+            RoutingRequest(
+                mode = mode,
+                estimatedContextTokens = history.sumOf { it.tokenCount }.coerceAtLeast(1024),
+                requiresVision = imageBase64s.isNotEmpty(),
+                requiresTools = false,
+                explicitProviderId = conv.selectedProviderId,
+                explicitModelId = conv.selectedModelId
+            ),
+            providers,
+            models,
+            settings
+        )
 
         var finalReply = ""
         var errorMsg: String? = null
         var totalMsgTokens = 0
         var costUsd = 0.0
+        var usedModel = decision.model
+        var usedProvider = decision.provider
 
-        chatRepo.streamAssistantReply(decision.provider, decision.model, promptMessages).collect { chunk ->
-            when (chunk) {
-                is StreamChunk.Delta -> {
-                    _streamingBuffer.value += chunk.text
-                }
-                is StreamChunk.Completed -> {
-                    finalReply = chunk.fullText
-                    totalMsgTokens = chunk.promptTokens + chunk.completionTokens
-                    costUsd = (chunk.promptTokens / 1000.0) * decision.model.inputCostPer1kUsd +
-                        (chunk.completionTokens / 1000.0) * decision.model.outputCostPer1kUsd
-                    chatRepo.recordUsage(
-                        decision.provider,
-                        decision.model,
-                        chunk.promptTokens,
-                        chunk.completionTokens,
-                        chunk.latencyMs,
-                        true
-                    )
-                }
-                is StreamChunk.Error -> {
-                    errorMsg = chunk.message
-                    chatRepo.recordUsage(decision.provider, decision.model, 0, 0, 0L, false, chunk.message)
+        for (candidate in chain) {
+            val prov = candidate.provider ?: continue
+            val mod = candidate.model ?: continue
+            usedProvider = prov
+            usedModel = mod
+            _streamingBuffer.value = ""
+            finalReply = ""
+            errorMsg = null
+            _toolActivity.value = "${mod.displayName} streaming..."
+
+            chatRepo.streamAssistantReply(prov, mod, promptMessages).collect { chunk ->
+                when (chunk) {
+                    is StreamChunk.Delta -> {
+                        _streamingBuffer.value += chunk.text
+                    }
+                    is StreamChunk.Completed -> {
+                        finalReply = chunk.fullText
+                        totalMsgTokens = chunk.promptTokens + chunk.completionTokens
+                        costUsd = (chunk.promptTokens / 1000.0) * mod.inputCostPer1kUsd +
+                            (chunk.completionTokens / 1000.0) * mod.outputCostPer1kUsd
+                        chatRepo.recordUsage(prov, mod, chunk.promptTokens, chunk.completionTokens, chunk.latencyMs, true)
+                    }
+                    is StreamChunk.Error -> {
+                        errorMsg = chunk.message
+                        chatRepo.recordUsage(prov, mod, 0, 0, 0L, false, chunk.message)
+                    }
                 }
             }
+            if (finalReply.isNotBlank()) break
         }
 
         _toolActivity.value = null
@@ -481,7 +611,7 @@ class ChatViewModel(
         _streamingBuffer.value = ""
 
         val savedText = if (errorMsg != null && finalReply.isBlank()) {
-            "Provider Error (${decision.provider.name}): $errorMsg"
+            "Provider Error (${usedProvider?.name ?: "Provider"}): $errorMsg"
         } else {
             finalReply.ifBlank { "(Empty response)" }
         }
@@ -493,7 +623,7 @@ class ChatViewModel(
                 branchIndex = branchIndex,
                 role = "ASSISTANT",
                 content = savedText,
-                modelLabel = decision.model.displayName,
+                modelLabel = usedModel?.displayName ?: "Model",
                 tokenCount = totalMsgTokens,
                 costUsd = costUsd,
                 isError = errorMsg != null && finalReply.isBlank()

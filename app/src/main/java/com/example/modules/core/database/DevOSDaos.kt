@@ -316,4 +316,50 @@ interface MemoryAndTelemetryDao {
 
     @Query("DELETE FROM backups WHERE id = :id")
     suspend fun deleteBackup(id: String)
+
+    @Query("SELECT * FROM project_memory_profiles")
+    fun observeProjectMemoryProfiles(): Flow<List<ProjectMemoryProfileEntity>>
+
+    @Query("SELECT * FROM project_memory_profiles WHERE projectId = :projectId")
+    suspend fun getProjectMemoryProfile(projectId: String): ProjectMemoryProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProjectMemoryProfile(profile: ProjectMemoryProfileEntity)
 }
+
+@Dao
+interface CloudDao {
+    @Query("SELECT * FROM cloud_workspaces ORDER BY createdAt DESC")
+    fun observeWorkspaces(): Flow<List<CloudWorkspaceEntity>>
+
+    @Query("SELECT * FROM cloud_workspaces ORDER BY createdAt DESC")
+    suspend fun getWorkspacesOnce(): List<CloudWorkspaceEntity>
+
+    @Query("SELECT * FROM cloud_workspaces WHERE id = :id")
+    suspend fun getWorkspace(id: String): CloudWorkspaceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertWorkspace(workspace: CloudWorkspaceEntity)
+
+    @Query("DELETE FROM cloud_workspaces WHERE id = :id")
+    suspend fun deleteWorkspace(id: String)
+
+    @Query("SELECT * FROM cloud_execution_logs ORDER BY executedAt DESC LIMIT 120")
+    fun observeLogs(): Flow<List<CloudExecutionLogEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertLog(log: CloudExecutionLogEntity)
+
+    @Query("SELECT * FROM workflow_schedules ORDER BY workflowId ASC")
+    fun observeWorkflowSchedules(): Flow<List<WorkflowScheduleEntity>>
+
+    @Query("SELECT * FROM workflow_schedules WHERE isEnabled = 1")
+    suspend fun getEnabledSchedulesOnce(): List<WorkflowScheduleEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSchedule(schedule: WorkflowScheduleEntity)
+
+    @Query("DELETE FROM workflow_schedules WHERE id = :id")
+    suspend fun deleteSchedule(id: String)
+}
+

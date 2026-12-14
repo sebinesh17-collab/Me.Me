@@ -7,6 +7,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.modules.aiprovider.ChatPromptMessage
 import com.example.modules.aiprovider.ProviderType
@@ -19,6 +20,7 @@ import com.example.modules.core.database.AIProviderEntity
 import com.example.modules.core.database.AgentTaskEntity
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.DevOSDatabase
+import com.example.modules.core.database.MemoryEntryEntity
 import com.example.modules.core.database.TaskCheckpointEntity
 import com.example.modules.core.database.WorkflowEntity
 import com.example.modules.core.database.WorkflowNodeEntity
@@ -31,7 +33,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,6 +43,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -88,26 +90,229 @@ class DevOSRobolectricTests {
     }
 
     @Test
-    fun `workflow engine validates and executes starter workflow end to end`() = runBlocking {
+    fun `agent orchestrator supports createAgent, delegateTask, multiple agents, secret redaction, and retryFailedTask`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        container.bootstrapDefaults()
+        try {
+            val proj = container.projectManager.createProject("OrchestratorProj", "Test project", "Kotlin")
+            container.database.memoryAndTelemetryDao().upsertMemory(
+                MemoryEntryEntity(
+                    id = "mem_secret_test",
+                    scope = "PROJECT",
+                    scopeId = proj.id,
+                    title = "Config Leak Check",
+                    content = "Token sk-supersecret1234567890 should never appear raw",
+                    keywords = "secret"
+                )
+            )
+            val shared = container.agentOrchestrator.shareApprovedProjectContext(proj.id, "agent_reviewer")
+            assertFalse(shared.contains("sk-supersecret1234567890"))
+            assertTrue(shared.contains("[REDACTED_KEY]"))
+
+            val custom = container.agentOrchestrator.createAgent(
+                name = "QA Specialist",
+                role = "QA",
+                description = "Verifies outputs",
+                instructions = "Inspect files and report",
+                priority = 9,
+                maxRetries = 2
+            )
+            assertEquals("QA Specialist", custom.name)
+
+            val delegated = container.agentOrchestrator.delegateTask(
+                fromAgentId = "agent_main_manager",
+                toAgentId = custom.id,
+                parentTaskId = null,
+                title = "Delegate Review",
+                input = "Inspect workspace structure",
+                projectId = proj.id,
+                awaitCompletion = true
+            )
+            assertEquals("COMPLETED", delegated.status)
+
+            val multi = container.agentOrchestrator.executeMultipleAgents(
+                assignments = listOf(
+                    Triple("agent_researcher", "Research", "Inspect README"),
+                    Triple("agent_security", "Security Audit", "Audit workspace")
+                ),
+                projectId = proj.id,
+                allowLimitedParallel = true
+            )
+            assertEquals(2, multi.size)
+            assertTrue(multi.all { it.status == "COMPLETED" })
+
+            val failedTask = AgentTaskEntity(
+                id = "task_retry_me",
+                agentId = custom.id,
+                projectId = proj.id,
+                title = "Retryable Failure",
+                input = "Diagnose compile error",
+                status = "FAILED",
+                error = "Missing import in Main.kt",
+                retryCount = 0
+            )
+            container.database.agentDao().upsertTask(failedTask)
+            val retried = container.agentOrchestrator.retryFailedTask("task_retry_me")
+            assertNotNull(retried)
+            assertEquals("COMPLETED", retried!!.status)
+            assertTrue(retried.output.contains("Missing import in Main.kt"))
+        } finally {
+            container.database.close()
+        }
+    }
+
+    @Test
+    fun `cloud workspace manager saves encrypted tokens and executes health, sync, exec, and build over HTTP`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val recordedPaths = mutableListOf<String>()
+
+        val serverJob = launch(Dispatchers.IO) {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                socket.use { s ->
+                    val input = s.getInputStream()
+                    val headerBytes = ByteArrayOutputStream()
+                    var prev4 = 0
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        headerBytes.write(b)
+                        prev4 = (prev4 shl 8) or (b and 0xFF)
+                        if (prev4 == 0x0D0A0D0A) break
+                    }
+                    val headers = headerBytes.toString(Charsets.UTF_8.name())
+                    val firstLine = headers.lines().firstOrNull().orEmpty()
+                    val path = firstLine.split(" ").getOrNull(1).orEmpty()
+                    synchronized(recordedPaths) { recordedPaths.add(path) }
+
+                    val contentLength = headers.lines()
+                        .firstOrNull { it.lowercase().startsWith("content-length:") }
+                        ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+                    if (contentLength > 0) {
+                        val reqBody = ByteArray(contentLength)
+                        var offset = 0
+                        while (offset < contentLength) {
+                            val r = input.read(reqBody, offset, contentLength - offset)
+                            if (r <= 0) break
+                            offset += r
+                        }
+                    }
+
+                    val body = when {
+                        path == "/api/health" -> """{"status":"ok"}"""
+                        path.endsWith("/files/sync") -> """{"exitCode":0,"output":"Synced project files cleanly"}"""
+                        path.endsWith("/exec") -> """{"exitCode":0,"output":"exec ok"}"""
+                        path.endsWith("/build") -> """{"exitCode":0,"output":"BUILD SUCCESSFUL","artifactUrl":"https://runner.local/app-debug.apk"}"""
+                        else -> """{"exitCode":0,"output":"ok"}"""
+                    }
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    s.getOutputStream().write(resp.toByteArray())
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+
+        try {
+            val ws = container.cloudWorkspaceManager.saveWorkspaceProfile(
+                existingId = null,
+                name = "Test Runner",
+                serverUrl = "http://127.0.0.1:${server.localPort}",
+                rawAuthToken = "cloud_secret_token_9999",
+                workspaceId = "ws_demo",
+                containerImage = "android-sdk:36"
+            )
+            assertFalse(ws.encryptedAuthToken == "cloud_secret_token_9999")
+            assertTrue(ws.tokenPreview.isNotBlank())
+
+            val health = container.cloudWorkspaceManager.testConnection(ws)
+            assertTrue(health.success)
+
+            val proj = container.projectManager.createProject("CloudProj", "Remote test", "Kotlin")
+            val sync = container.cloudWorkspaceManager.syncProjectFiles(ws, proj)
+            assertTrue(sync.success)
+
+            val exec = container.cloudWorkspaceManager.executeRemoteCommand(ws, proj.id, "ls -la")
+            assertTrue(exec.success)
+            assertEquals("exec ok", exec.output)
+
+            val build = container.cloudWorkspaceManager.triggerRemoteBuild(ws, proj.id)
+            assertTrue(build.success)
+            assertEquals("https://runner.local/app-debug.apk", build.artifactUrl)
+            assertTrue(recordedPaths.any { it.contains("/files/sync") })
+            assertTrue(recordedPaths.any { it.contains("/build") })
+        } finally {
+            server.close()
+            serverJob.cancel()
+            container.database.close()
+        }
+    }
+
+    @Test
+    fun `workflow engine validates, branches, handles approval gate, duplicates, and imports JSON`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val container = AppContainer(context)
         try {
-            val wf = WorkflowEntity("wf_test", "Test Graph", "Unit test graph")
+            val wf = WorkflowEntity("wf_test", "Approval Pipeline", "Unit test graph")
             val nodes = listOf(
                 WorkflowNodeEntity("n1", "wf_test", WorkflowNodeType.START.name, "Start", "{\"initialPayload\":\"hello\"}", 0f, 0f),
                 WorkflowNodeEntity("n2", "wf_test", WorkflowNodeType.CONDITIONAL.name, "Check", "{\"contains\":\"hello\"}", 100f, 0f),
-                WorkflowNodeEntity("n3", "wf_test", WorkflowNodeType.END.name, "End", "{}", 200f, 0f)
+                WorkflowNodeEntity("n3", "wf_test", WorkflowNodeType.APPROVAL.name, "Owner Gate", "{}", 200f, 0f),
+                WorkflowNodeEntity("n4", "wf_test", WorkflowNodeType.END.name, "End", "{}", 300f, 0f)
             )
             val edges = listOf(
                 WorkflowEdge("e1", "n1", "n2"),
-                WorkflowEdge("e2", "n2", "n3", "true")
+                WorkflowEdge("e2", "n2", "n3", "true"),
+                WorkflowEdge("e3", "n3", "n4")
             )
             container.workflowEngine.saveWorkflowWithNodes(wf, nodes, edges)
             val validation = container.workflowEngine.validateWorkflow(nodes, edges)
             assertTrue(validation.isValid)
 
-            val exec = container.workflowEngine.executeWorkflow(wf)
-            assertEquals("COMPLETED", exec.status)
+            val paused = container.workflowEngine.executeWorkflow(wf, approvalGranted = false)
+            assertEquals("AWAITING_APPROVAL", paused.status)
+            assertEquals("n3", paused.currentNodeId)
+
+            val resumed = container.workflowEngine.executeWorkflow(
+                wf,
+                approvalGranted = true,
+                startFromNodeId = paused.currentNodeId
+            )
+            assertEquals("COMPLETED", resumed.status)
+
+            val dup = container.workflowEngine.duplicateWorkflow(wf)
+            assertTrue(dup.name.contains("Copy"))
+            val exported = container.workflowEngine.exportWorkflowJson(wf, nodes)
+            val imported = container.workflowEngine.importWorkflowJson(exported)
+            assertEquals("Approval Pipeline", imported.name)
+        } finally {
+            container.database.close()
+        }
+    }
+
+    @Test
+    fun `project workspace manager creates folders, snapshots backups on delete, and auto-indexes project memory`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        try {
+            val proj = container.projectManager.createProject("MemoryIndexedApp", "Auto index test", "Kotlin")
+            container.projectManager.createFolder(proj, "src/feature")
+            container.projectManager.writeFile(
+                proj,
+                "build.gradle.kts",
+                "dependencies { implementation(\"androidx.compose.ui:ui\") implementation(\"androidx.room:room-runtime\") }"
+            )
+            container.projectManager.writeFile(proj, "src/feature/Sample.kt", "fun broken() { val x = 1")
+            val profile = container.projectManager.analyzeAndIndexProjectMemory(proj)
+            assertTrue(profile.frameworksJson.contains("Jetpack Compose"))
+            assertTrue(profile.frameworksJson.contains("Room Database"))
+            assertTrue(profile.lastBuildStatus.startsWith("FAIL"))
+
+            assertTrue(container.projectManager.deleteFileSafely(proj, "src/feature/Sample.kt"))
+            val fixedProfile = container.projectManager.analyzeAndIndexProjectMemory(proj)
+            assertFalse(fixedProfile.lastBuildStatus.startsWith("FAIL"))
         } finally {
             container.database.close()
         }
@@ -169,7 +374,7 @@ class DevOSRobolectricTests {
                 val turn = turnCounter.incrementAndGet()
                 socket.use { s ->
                     val input = s.getInputStream()
-                    val headerBytes = java.io.ByteArrayOutputStream()
+                    val headerBytes = ByteArrayOutputStream()
                     var prev4 = 0
                     while (true) {
                         val b = input.read()
@@ -256,7 +461,7 @@ class DevOSRobolectricTests {
     }
 
     @Test
-    fun `compose navigation traverses all 5 primary destinations and control center`() {
+    fun `compose navigation traverses all 5 primary destinations, cloud workspace tab, and real-time monitor`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val container = AppContainer(context)
         container.bootstrapDefaults()
@@ -286,14 +491,19 @@ class DevOSRobolectricTests {
         composeRule.onNodeWithTag("nav_workflows").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("workflow_create_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("workflow_import_button").assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_devtools").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Developer Tools").assertIsDisplayed()
+        composeRule.onNodeWithTag("devtools_tab_cloud").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("devtools_cloud_add_button").assertIsDisplayed()
 
         composeRule.onNodeWithTag("topbar_control_center_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Owner Control Center").assertIsDisplayed()
+        composeRule.onNodeWithText("Real-Time Monitor & Control").assertIsDisplayed()
+        composeRule.onNodeWithTag("control_run_worker").assertIsDisplayed()
 
         container.database.close()
     }

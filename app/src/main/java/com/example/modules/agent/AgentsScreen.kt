@@ -18,12 +18,14 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -112,7 +114,7 @@ fun AgentsScreen(viewModel: WorkstationViewModel) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(agent.name, style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "${agent.role} · $modelLabel · ${agent.approvalPolicy}",
+                                    "${agent.role} · P${agent.priority} · $modelLabel · ${agent.approvalPolicy}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -224,6 +226,15 @@ fun AgentsScreen(viewModel: WorkstationViewModel) {
                                     Text("Approve & Run")
                                 }
                             }
+                            if (task.status == "FAILED") {
+                                OutlinedButton(
+                                    onClick = { viewModel.retryAgentTask(task.id) },
+                                    modifier = Modifier.testTag("retry_task_${task.id}")
+                                ) {
+                                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Text("Retry")
+                                }
+                            }
                             if (task.status == "RUNNING") {
                                 IconButton(onClick = { viewModel.pauseTask(task.id) }) {
                                     Icon(Icons.Outlined.Pause, contentDescription = "Pause task")
@@ -326,6 +337,7 @@ fun AgentsScreen(viewModel: WorkstationViewModel) {
     if (showCreateTeam) {
         var name by remember { mutableStateOf("") }
         var desc by remember { mutableStateOf("") }
+        var parallelMode by remember { mutableStateOf(false) }
         val selectedIds = remember { mutableStateListOf<String>() }
         AlertDialog(
             onDismissRequest = { showCreateTeam = false },
@@ -334,9 +346,21 @@ fun AgentsScreen(viewModel: WorkstationViewModel) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Team Name") })
                     OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("Responsibilities") })
-                    Text("Select Agents (execution order):", style = MaterialTheme.typography.labelSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !parallelMode,
+                            onClick = { parallelMode = false },
+                            label = { Text("Sequential", style = MaterialTheme.typography.labelSmall) }
+                        )
+                        FilterChip(
+                            selected = parallelMode,
+                            onClick = { parallelMode = true },
+                            label = { Text("Limited Parallel", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                    Text("Select Agents (${agents.size} available):", style = MaterialTheme.typography.labelSmall)
                     LazyColumn(modifier = Modifier.height(160.dp)) {
-                        items(agents.take(10), key = { it.id }) { a ->
+                        items(agents, key = { it.id }) { a ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(
                                     checked = a.id in selectedIds,
@@ -353,7 +377,12 @@ fun AgentsScreen(viewModel: WorkstationViewModel) {
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.createTeam(name, desc, selectedIds.toList())
+                        viewModel.createTeam(
+                            name = name,
+                            description = desc,
+                            orderedAgentIds = selectedIds.toList(),
+                            executionMode = if (parallelMode) "LIMITED_PARALLEL" else "SEQUENTIAL"
+                        )
                         showCreateTeam = false
                     },
                     enabled = name.isNotBlank() && selectedIds.isNotEmpty()

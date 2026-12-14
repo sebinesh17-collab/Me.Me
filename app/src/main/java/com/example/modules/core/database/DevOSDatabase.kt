@@ -35,9 +35,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ExecutionLogEntity::class,
         ResourceSnapshotEntity::class,
         APIUsageEntity::class,
-        BackupEntity::class
+        BackupEntity::class,
+        CloudWorkspaceEntity::class,
+        CloudExecutionLogEntity::class,
+        ProjectMemoryProfileEntity::class,
+        WorkflowScheduleEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class DevOSDatabase : RoomDatabase() {
@@ -49,12 +53,82 @@ abstract class DevOSDatabase : RoomDatabase() {
     abstract fun extensionDao(): ExtensionDao
     abstract fun workflowDao(): WorkflowDao
     abstract fun memoryAndTelemetryDao(): MemoryAndTelemetryDao
+    abstract fun cloudDao(): CloudDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_conversationId ON messages(conversationId)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_memory_scope ON memory_entries(scope, scopeId)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cloud_workspaces` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `serverUrl` TEXT NOT NULL,
+                        `encryptedAuthToken` TEXT NOT NULL,
+                        `tokenPreview` TEXT NOT NULL,
+                        `workspaceId` TEXT NOT NULL,
+                        `containerImage` TEXT NOT NULL,
+                        `envVarsEncryptedJson` TEXT NOT NULL,
+                        `isConnected` INTEGER NOT NULL,
+                        `lastLatencyMs` INTEGER NOT NULL,
+                        `lastSyncAt` INTEGER,
+                        `lastError` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cloud_execution_logs` (
+                        `id` TEXT NOT NULL,
+                        `workspaceId` TEXT NOT NULL,
+                        `projectId` TEXT,
+                        `operation` TEXT NOT NULL,
+                        `commandOrPath` TEXT NOT NULL,
+                        `exitCode` INTEGER NOT NULL,
+                        `outputLog` TEXT NOT NULL,
+                        `artifactUrl` TEXT,
+                        `durationMs` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `executedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `project_memory_profiles` (
+                        `projectId` TEXT NOT NULL,
+                        `languagesJson` TEXT NOT NULL,
+                        `frameworksJson` TEXT NOT NULL,
+                        `dependenciesJson` TEXT NOT NULL,
+                        `buildConfigSummary` TEXT NOT NULL,
+                        `knownBugsJson` TEXT NOT NULL,
+                        `decisionsSummary` TEXT NOT NULL,
+                        `lastBuildStatus` TEXT NOT NULL,
+                        `completionPct` INTEGER NOT NULL,
+                        `lastIndexedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`projectId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `workflow_schedules` (
+                        `id` TEXT NOT NULL,
+                        `workflowId` TEXT NOT NULL,
+                        `triggerType` TEXT NOT NULL,
+                        `intervalMinutes` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `lastRunAt` INTEGER,
+                        `lastStatus` TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
             }
         }
 

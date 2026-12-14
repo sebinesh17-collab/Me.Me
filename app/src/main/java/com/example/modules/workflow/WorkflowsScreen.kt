@@ -27,9 +27,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -52,8 +57,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,6 +69,8 @@ import com.example.modules.core.database.WorkflowNodeEntity
 import com.example.modules.designsystem.CompactHeaderBar
 import com.example.modules.designsystem.EmptyWorkstationState
 import com.example.modules.designsystem.HairlinePanel
+import com.example.modules.designsystem.MonoCodeBlock
+import com.example.modules.designsystem.SectionLabel
 import com.example.modules.designsystem.StatusPill
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralError
@@ -73,9 +82,11 @@ import kotlin.math.roundToInt
 fun WorkflowsScreen(viewModel: WorkstationViewModel) {
     val workflows by viewModel.workflows.collectAsStateWithLifecycle()
     val executions by viewModel.workflowExecutions.collectAsStateWithLifecycle()
+    val schedules by viewModel.workflowSchedules.collectAsStateWithLifecycle()
     val editingWorkflow by viewModel.editingWorkflow.collectAsStateWithLifecycle()
 
     var showNewDialog by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
 
     if (editingWorkflow != null) {
         WorkflowVisualEditor(viewModel = viewModel)
@@ -88,11 +99,18 @@ fun WorkflowsScreen(viewModel: WorkstationViewModel) {
             subtitle = "${workflows.size} automation graphs · ${executions.size} recent runs",
             actions = {
                 TextButton(
+                    onClick = { showImportDialog = true },
+                    modifier = Modifier.testTag("workflow_import_button")
+                ) {
+                    Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text("Import")
+                }
+                TextButton(
                     onClick = { showNewDialog = true },
                     modifier = Modifier.testTag("workflow_create_button")
                 ) {
                     Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text("New Workflow")
+                    Text("New")
                 }
             }
         )
@@ -101,7 +119,7 @@ fun WorkflowsScreen(viewModel: WorkstationViewModel) {
             EmptyWorkstationState(
                 icon = Icons.Outlined.AccountTree,
                 title = "Visual Workflow Automation",
-                message = "Create node-based automation graphs combining AI models, agents, HTTP requests, conditionals, memory, and approvals.",
+                message = "Create node-based automation graphs combining AI models, sub-agents, parallel branches, retries, conditionals, memory, and approvals.",
                 actionLabel = "Create Starter Workflow",
                 onAction = { viewModel.createStarterWorkflow("Code Audit Pipeline", "Start -> AI Model -> Memory -> End") },
                 modifier = Modifier.weight(1f)
@@ -112,6 +130,8 @@ fun WorkflowsScreen(viewModel: WorkstationViewModel) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(workflows, key = { it.id }) { wf ->
+                    val sched = schedules.firstOrNull { it.workflowId == wf.id }
+                    val isScheduled = sched?.isEnabled == true
                     HairlinePanel(onClick = { viewModel.openWorkflowEditor(wf) }) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -119,8 +139,55 @@ fun WorkflowsScreen(viewModel: WorkstationViewModel) {
                                 Text(wf.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             StatusPill(wf.lastStatus, if (wf.lastStatus == "COMPLETED") EmeraldPrimary else CyanAccent)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedButton(onClick = { viewModel.duplicateWorkflow(wf) }) {
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Text("Duplicate")
+                            }
+                            FilterChip(
+                                selected = isScheduled,
+                                onClick = { viewModel.scheduleWorkflow(wf, 60L, !isScheduled) },
+                                label = { Text(if (isScheduled) "Scheduled 60m" else "Schedule", style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = { Icon(Icons.Outlined.Schedule, contentDescription = null, modifier = Modifier.size(14.dp)) }
+                            )
                             IconButton(onClick = { viewModel.deleteWorkflow(wf.id) }) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete workflow")
+                            }
+                        }
+                    }
+                }
+
+                if (executions.isNotEmpty()) {
+                    item { SectionLabel("Recent Workflow Runs (${executions.size})") }
+                    items(executions.take(8), key = { it.id }) { exec ->
+                        val wfName = workflows.firstOrNull { it.id == exec.workflowId }?.name ?: exec.workflowId
+                        HairlinePanel {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(wfName, style = MaterialTheme.typography.titleSmall)
+                                    exec.errorDetails?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = CoralError) }
+                                }
+                                StatusPill(
+                                    exec.status,
+                                    when (exec.status) {
+                                        "COMPLETED" -> EmeraldPrimary
+                                        "AWAITING_APPROVAL" -> AmberWarn
+                                        "FAILED" -> CoralError
+                                        else -> CyanAccent
+                                    }
+                                )
+                            }
+                            if (exec.status == "AWAITING_APPROVAL") {
+                                Spacer(Modifier.height(6.dp))
+                                Button(
+                                    onClick = { viewModel.approveAndResumeWorkflow(exec) },
+                                    modifier = Modifier.testTag("workflow_approve_exec_${exec.id}")
+                                ) {
+                                    Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Text("Approve & Resume")
+                                }
                             }
                         }
                     }
@@ -153,6 +220,33 @@ fun WorkflowsScreen(viewModel: WorkstationViewModel) {
             dismissButton = { TextButton(onClick = { showNewDialog = false }) { Text("Cancel") } }
         )
     }
+
+    if (showImportDialog) {
+        var rawJson by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showImportDialog = false },
+            title = { Text("Import Workflow JSON") },
+            text = {
+                OutlinedTextField(
+                    value = rawJson,
+                    onValueChange = { rawJson = it },
+                    label = { Text("Paste exported workflow JSON") },
+                    minLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.importWorkflowJson(rawJson)
+                        showImportDialog = false
+                    },
+                    enabled = rawJson.isNotBlank()
+                ) { Text("Import") }
+            },
+            dismissButton = { TextButton(onClick = { showImportDialog = false }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable
@@ -166,6 +260,8 @@ private fun WorkflowVisualEditor(viewModel: WorkstationViewModel) {
     var linkingFromNodeId by remember { mutableStateOf<String?>(null) }
     var inspectingNode by remember { mutableStateOf<WorkflowNodeEntity?>(null) }
     var stepByStepDebug by remember { mutableStateOf(false) }
+    var exportedJson by remember { mutableStateOf<String?>(null) }
+    val clipboard = LocalClipboardManager.current
 
     val validation = remember(nodes, edges) { viewModel.validateEditingWorkflow() }
     val density = LocalDensity.current
@@ -181,6 +277,9 @@ private fun WorkflowVisualEditor(viewModel: WorkstationViewModel) {
                 }
             },
             actions = {
+                IconButton(onClick = { exportedJson = viewModel.exportEditingWorkflowJson() }) {
+                    Icon(Icons.Outlined.Download, contentDescription = "Export JSON")
+                }
                 Box {
                     OutlinedButton(onClick = { showNodePicker = true }, modifier = Modifier.testTag("workflow_add_node_button")) {
                         Text("+ Node")
@@ -362,6 +461,22 @@ private fun WorkflowVisualEditor(viewModel: WorkstationViewModel) {
                     TextButton(onClick = { inspectingNode = null }) { Text("Close") }
                 }
             }
+        )
+    }
+
+    exportedJson?.let { raw ->
+        AlertDialog(
+            onDismissRequest = { exportedJson = null },
+            title = { Text("Exported Workflow JSON") },
+            text = { MonoCodeBlock(code = raw.take(3000), language = "json") },
+            confirmButton = {
+                Button(onClick = {
+                    clipboard.setText(AnnotatedString(raw))
+                    viewModel.showToast("Copied workflow JSON to clipboard")
+                    exportedJson = null
+                }) { Text("Copy") }
+            },
+            dismissButton = { TextButton(onClick = { exportedJson = null }) { Text("Close") } }
         )
     }
 }

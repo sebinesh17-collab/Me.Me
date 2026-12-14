@@ -9,17 +9,13 @@ import com.example.modules.core.FeatureImplementationTracker
 import com.example.modules.core.database.AIModelEntity
 import com.example.modules.core.database.AIProviderEntity
 import com.example.modules.core.database.UserSettingsEntity
-import com.example.modules.core.database.WorkflowNodeEntity
 import com.example.modules.git.LocalGitWorkspaceEngine
 import com.example.modules.modelrouter.ChatMode
 import com.example.modules.modelrouter.ModelRouter
 import com.example.modules.modelrouter.RoutingRequest
 import com.example.modules.plugins.ExtensionCompatibilityValidator
-import com.example.modules.security.SecurityInspector
 import com.example.modules.security.SecurityRiskLevel
 import com.example.modules.skills.SkillParser
-import com.example.modules.workflow.WorkflowEdge
-import com.example.modules.workflow.WorkflowNodeType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -28,26 +24,38 @@ import java.nio.file.Files
 
 class DevOSUnitTests {
     @Test
-    fun `model router selects coding tier and respects manual override`() {
+    fun `model router selects coding tier, builds fallback chain, and respects manual override`() {
         val router = ModelRouter()
         val p1 = AIProviderEntity("p1", "OpenAI", "OPENAI", "https://api.openai.com/v1", "enc", "sk-1234", isEnabled = true)
+        val p2 = AIProviderEntity("p2", "Anthropic", "ANTHROPIC", "https://api.anthropic.com", "enc2", "sk-ant", isEnabled = true)
         val fastModel = AIModelEntity("m_fast", "p1", "gpt-4o-mini", "GPT-4o Mini", 128000, 4096, true, true, true, tier = "FAST")
         val codingModel = AIModelEntity("m_code", "p1", "o3-mini", "o3-mini", 200000, 16384, false, true, true, tier = "CODING")
+        val fallbackModel = AIModelEntity("m_claude", "p2", "claude-3-7-sonnet", "Claude 3.7", 200000, 8192, true, true, true, tier = "CODING")
         val settings = UserSettingsEntity(autoModelRouting = true)
 
         val autoDecision = router.selectModel(
             RoutingRequest(mode = ChatMode.CODING, estimatedContextTokens = 4000, requiresTools = true),
-            listOf(p1),
-            listOf(fastModel, codingModel),
+            listOf(p1, p2),
+            listOf(fastModel, codingModel, fallbackModel),
             settings
         )
         assertEquals("m_code", autoDecision.model?.id)
         assertFalse(autoDecision.isManualOverride)
 
+        val chain = router.selectModelChain(
+            RoutingRequest(mode = ChatMode.CODING, estimatedContextTokens = 4000, requiresTools = true),
+            listOf(p1, p2),
+            listOf(fastModel, codingModel, fallbackModel),
+            settings
+        )
+        assertEquals(3, chain.size)
+        assertEquals("m_code", chain[0].model?.id)
+        assertTrue(chain.drop(1).any { it.provider?.id == "p2" && it.reason.contains("Fallback") })
+
         val manualDecision = router.selectModel(
             RoutingRequest(mode = ChatMode.CODING, estimatedContextTokens = 4000, explicitModelId = "m_fast"),
-            listOf(p1),
-            listOf(fastModel, codingModel),
+            listOf(p1, p2),
+            listOf(fastModel, codingModel, fallbackModel),
             settings
         )
         assertEquals("m_fast", manualDecision.model?.id)
@@ -157,8 +165,34 @@ class DevOSUnitTests {
     }
 
     @Test
-    fun `built-in agents and feature tracker cover all 20 agents and 39 modules`() {
-        assertEquals(20, BuiltInAgents.all().size)
-        assertEquals(39, FeatureImplementationTracker.modules.size)
+    fun `built-in agents include main agent plus all 17 specialized sub-agents and all 41 modules`() {
+        val agents = BuiltInAgents.all()
+        assertEquals(25, agents.size)
+        assertEquals(41, FeatureImplementationTracker.modules.size)
+
+        val expectedNames = listOf(
+            "Main Agent",
+            "Research Agent",
+            "Software Architect Agent",
+            "Coding Agent",
+            "Frontend Agent",
+            "Backend Agent",
+            "Android Development Agent",
+            "Database Agent",
+            "API Integration Agent",
+            "Testing Agent",
+            "Debugging Agent",
+            "Security Review Agent",
+            "Documentation Agent",
+            "Performance Optimization Agent",
+            "Build Agent",
+            "Deployment Agent",
+            "Code Review Agent",
+            "Project Management Agent"
+        )
+        val actualNames = agents.map { it.name }.toSet()
+        expectedNames.forEach { expected ->
+            assertTrue("Missing built-in agent: $expected", expected in actualNames)
+        }
     }
 }

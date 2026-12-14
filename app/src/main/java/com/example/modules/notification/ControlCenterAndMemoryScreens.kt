@@ -54,12 +54,19 @@ fun ControlCenterScreen(
 ) {
     val resource by viewModel.resourceState.collectAsStateWithLifecycle()
     val storage by viewModel.storageBreakdown.collectAsStateWithLifecycle()
+    val agents by viewModel.agents.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+    val cloudWorkspaces by viewModel.cloudWorkspaces.collectAsStateWithLifecycle()
+    val memoryProfiles by viewModel.projectMemoryProfiles.collectAsStateWithLifecycle()
+    val bgStatus by viewModel.backgroundEngineStatus.collectAsStateWithLifecycle()
     val notifications by viewModel.notifications.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     val usage by viewModel.usageHistory.collectAsStateWithLifecycle()
 
+    val activeAgentsCount = agents.count { it.status == "RUNNING" || it.status == "AWAITING_APPROVAL" }
+    val idleAgentsCount = (agents.size - activeAgentsCount).coerceAtLeast(0)
     val runningCount = tasks.count { it.status == "RUNNING" }
+    val queuedCount = tasks.count { it.status == "QUEUED" }
     val pausedCount = tasks.count { it.status == "PAUSED" || it.status == "AWAITING_APPROVAL" }
     val completedCount = tasks.count { it.status == "COMPLETED" }
     val failedCount = tasks.count { it.status == "FAILED" }
@@ -72,7 +79,7 @@ fun ControlCenterScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         CompactHeaderBar(
-            title = "Owner Control Center",
+            title = "Real-Time Monitor & Control",
             subtitle = resource.policyMessage,
             navigationIcon = {
                 IconButton(onClick = onBack) {
@@ -86,12 +93,25 @@ fun ControlCenterScreen(
 
         LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
-                SectionLabel("Execution Controls")
+                SectionLabel("Autonomous Execution & Background Engine")
                 Spacer(Modifier.height(6.dp))
                 HairlinePanel {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Agents: $activeAgentsCount active · $idleAgentsCount idle", style = MaterialTheme.typography.titleSmall, color = CyanAccent)
+                        StatusPill(
+                            if (bgStatus.foregroundServiceActive) "FGS ACTIVE" else "FGS STANDBY",
+                            if (bgStatus.foregroundServiceActive) EmeraldPrimary else CyanAccent
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
                     Text(
-                        "Running: $runningCount · Paused/Approval: $pausedCount · Completed: $completedCount · Failed: $failedCount",
+                        "Tasks — Running: $runningCount · Queued: $queuedCount · Paused/Approval: $pausedCount · Done: $completedCount · Failed: $failedCount",
                         style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "Background Service: ${bgStatus.activeSummary} · WorkManager: ${bgStatus.workerStatus}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -99,31 +119,34 @@ fun ControlCenterScreen(
                             Text("Pause All")
                         }
                         OutlinedButton(onClick = viewModel::resumeSafeTasks, modifier = Modifier.testTag("control_resume_all")) {
-                            Text("Resume Safe")
+                            Text("Resume")
+                        }
+                        OutlinedButton(onClick = viewModel::triggerBackgroundQueueNow, modifier = Modifier.testTag("control_run_worker")) {
+                            Text("Run Queue")
                         }
                         Button(
                             onClick = viewModel::emergencyStopAll,
                             colors = ButtonDefaults.buttonColors(containerColor = CoralError),
                             modifier = Modifier.testTag("control_emergency_stop")
                         ) {
-                            Text("Emergency Stop")
+                            Text("Stop")
                         }
                     }
                 }
             }
 
             item {
-                SectionLabel("Hardware Telemetry & Thermal Policy")
+                SectionLabel("Compute, Memory, Thermal & Network")
                 Spacer(Modifier.height(6.dp))
                 HairlinePanel {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Thermal State", style = MaterialTheme.typography.bodyMedium)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("CPU Est: ${resource.cpuLoadPercent}% · Net: ${resource.networkTransport}", style = MaterialTheme.typography.bodyMedium)
                         StatusPill("${resource.thermalState.label} (${resource.batteryTempC}°C)", thermalColor)
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "System RAM: ${resource.availableRamMb} MB free / ${resource.totalRamMb} MB total" +
-                            if (resource.isLowRamSystem) " (3GB Low-RAM sequential policy)" else "",
+                            if (resource.isLowRamSystem) " (Low-RAM sequential cap ${resource.concurrencyCap})" else "",
                         style = MaterialTheme.typography.bodySmall
                     )
                     val ramUsedFraction = if (resource.totalRamMb > 0) {
@@ -131,11 +154,71 @@ fun ControlCenterScreen(
                     } else 0f
                     LinearProgressIndicator(progress = { ramUsedFraction }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
                     Text(
-                        "App JVM Heap: ${resource.appHeapUsedMb} / ${resource.appHeapMaxMb} MB · Battery: ${resource.batteryPercent}% " +
+                        "JVM Heap: ${resource.appHeapUsedMb}/${resource.appHeapMaxMb} MB · Battery: ${resource.batteryPercent}% " +
                             if (resource.isCharging) "(Charging)" else "(Discharging)",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            item {
+                SectionLabel("Cloud Workspaces & Project Memory Index")
+                Spacer(Modifier.height(6.dp))
+                HairlinePanel {
+                    val primaryCloud = cloudWorkspaces.firstOrNull { it.isConnected } ?: cloudWorkspaces.firstOrNull()
+                    val cloudLabel = primaryCloud?.let {
+                        "${it.name}: " + if (it.isConnected) "ONLINE (${it.lastLatencyMs}ms)" else "OFFLINE"
+                    } ?: "Not configured (DevTools -> Cloud)"
+                    Text("Cloud Workspace: $cloudLabel", style = MaterialTheme.typography.bodySmall, color = CyanAccent)
+                    Spacer(Modifier.height(4.dp))
+                    if (memoryProfiles.isEmpty()) {
+                        Text("No projects indexed yet.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        memoryProfiles.take(4).forEach { prof ->
+                            Text(
+                                "• ${prof.projectId}: ${prof.lastBuildStatus} · ${prof.completionPct}% · ${prof.languagesJson}",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (tasks.isNotEmpty()) {
+                item { SectionLabel("Task Timeline (${tasks.size})") }
+                items(tasks.take(8), key = { it.id }) { task ->
+                    val statusColor = when (task.status) {
+                        "COMPLETED" -> EmeraldPrimary
+                        "RUNNING" -> CyanAccent
+                        "AWAITING_APPROVAL", "PAUSED" -> AmberWarn
+                        "FAILED", "CANCELLED" -> CoralError
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    HairlinePanel {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(task.title, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Step ${task.currentStep}/${task.totalSteps} · Retries ${task.retryCount} · ${task.checkpointSummary}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            StatusPill(task.status, statusColor)
+                        }
+                        if (task.status == "FAILED" || task.status == "AWAITING_APPROVAL") {
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (task.status == "FAILED") {
+                                    OutlinedButton(onClick = { viewModel.retryAgentTask(task.id) }) { Text("Retry") }
+                                }
+                                if (task.status == "AWAITING_APPROVAL") {
+                                    Button(onClick = { viewModel.approveTask(task.id) }) { Text("Approve") }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

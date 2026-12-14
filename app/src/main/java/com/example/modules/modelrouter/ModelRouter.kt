@@ -40,32 +40,24 @@ class ModelRouter {
         models: List<AIModelEntity>,
         settings: UserSettingsEntity?
     ): RoutingDecision {
+        return selectModelChain(request, providers, models, settings).firstOrNull()
+            ?: RoutingDecision(null, null, "No enabled AI provider/model configured.", false)
+    }
+
+    /**
+     * Returns an ordered candidate chain (primary choice first, followed by fallback providers/models)
+     * so callers can fail over seamlessly on HTTP 429/5xx, timeouts, or rate limits.
+     */
+    fun selectModelChain(
+        request: RoutingRequest,
+        providers: List<AIProviderEntity>,
+        models: List<AIModelEntity>,
+        settings: UserSettingsEntity?
+    ): List<RoutingDecision> {
         val enabledProviders = providers.filter { it.isEnabled }.associateBy { it.id }
         val enabledModels = models.filter { it.isEnabled && enabledProviders.containsKey(it.providerId) }
+        if (enabledModels.isEmpty()) return emptyList()
 
-        if (enabledModels.isEmpty()) {
-            return RoutingDecision(null, null, "No enabled AI provider/model configured.", false)
-        }
-
-        // Respect explicit manual override first
-        val overrideModelId = request.explicitModelId
-        if (!overrideModelId.isNullOrBlank()) {
-            val manual = enabledModels.firstOrNull { it.id == overrideModelId || it.modelIdentifier == overrideModelId }
-            if (manual != null) {
-                val prov = enabledProviders[manual.providerId]
-                return RoutingDecision(prov, manual, "Owner manual override: ${manual.displayName}", true)
-            }
-        }
-
-        // If auto-routing disabled, use global active model
-        if (settings != null && !settings.autoModelRouting && !settings.activeModelId.isNullOrBlank()) {
-            val pinned = enabledModels.firstOrNull { it.id == settings.activeModelId }
-            if (pinned != null) {
-                return RoutingDecision(enabledProviders[pinned.providerId], pinned, "Pinned default model", true)
-            }
-        }
-
-        // Score candidate models
         val desiredTier = when (request.mode) {
             ChatMode.CODING, ChatMode.DEVELOPER, ChatMode.AGENT, ChatMode.PROJECT -> "CODING"
             ChatMode.RESEARCH, ChatMode.PLANNING, ChatMode.ANALYSIS -> "REASONING"
@@ -73,13 +65,22 @@ class ModelRouter {
             ChatMode.MULTI_MODEL -> "BALANCED"
         }
 
-        val scored = enabledModels.mapNotNull { model ->
+        val ranked = enabledModels.mapNotNull { model ->
             val provider = enabledProviders[model.providerId] ?: return@mapNotNull null
-            if (request.requiresVision && !model.supportsVision) return@mapNotNull null
-            if (request.requiresTools && !model.supportsTools) return@mapNotNull null
-            if (model.contextWindow < request.estimatedContextTokens) return@mapNotNull null
-
             var score = 100
+            if (!request.explicitModelId.isNullOrBlank() &&
+                (model.id == request.explicitModelId || model.modelIdentifier == request.explicitModelId)
+            ) {
+                score += 1000
+            } else if (settings != null && !settings.autoModelRouting && model.id == settings.activeModelId) {
+                score += 500
+            }
+            if (!request.explicitProviderId.isNullOrBlank() && provider.id == request.explicitProviderId) {
+                score += 120
+            }
+            if (request.requiresVision && !model.supportsVision) score -= 200
+            if (request.requiresTools && !model.supportsTools) score -= 120
+            if (model.contextWindow < request.estimatedContextTokens) score -= 80
             if (model.tier == desiredTier) score += 40
             if (provider.lastError == null) score += 20 else score -= 25
             if ((provider.rateLimitRemaining ?: 10) <= 0) score -= 50
@@ -87,24 +88,23 @@ class ModelRouter {
                 score -= 10
             }
             Triple(provider, model, score)
-        }.maxByOrNull { it.third }
+        }.sortedByDescending { it.third }
 
-        if (scored != null) {
-            return RoutingDecision(
-                provider = scored.first,
-                model = scored.second,
-                reason = "Auto-routed for ${request.mode.label} (${scored.second.tier} tier, ${scored.first.name})",
-                isManualOverride = false
+        return ranked.mapIndexed { idx, (provider, model, _) ->
+            val isManual = (!request.explicitModelId.isNullOrBlank() &&
+                (model.id == request.explicitModelId || model.modelIdentifier == request.explicitModelId)) ||
+                (settings != null && !settings.autoModelRouting && model.id == settings.activeModelId)
+            val reason = when {
+                isManual && idx == 0 -> "Owner manual override: ${model.displayName}"
+                idx == 0 -> "Auto-routed for ${request.mode.label} (${model.tier} tier, ${provider.name})"
+                else -> "Fallback #${idx} (${provider.name} · ${model.displayName})"
+            }
+            RoutingDecision(
+                provider = provider,
+                model = model,
+                reason = reason,
+                isManualOverride = isManual
             )
-        }
-
-        // Fallback to first enabled model
-        val fallback = enabledModels.first()
-        return RoutingDecision(
-            provider = enabledProviders[fallback.providerId],
-            model = fallback,
-            reason = "Fallback to available model ${fallback.displayName}",
-            isManualOverride = false
-        )
+        }.distinctBy { "${it.provider?.id}:${it.model?.id}" }
     }
 }

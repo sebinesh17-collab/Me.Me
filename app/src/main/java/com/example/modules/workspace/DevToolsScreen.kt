@@ -23,13 +23,20 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -56,6 +63,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -83,7 +91,7 @@ fun DevToolsScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         CompactHeaderBar(
             title = "Developer Tools",
-            subtitle = "Editor · Terminal/Termux · Git/GitHub · Skills · Plugins · MCP"
+            subtitle = "Editor · Terminal · Git · Skills · Plugins/MCP · Cloud"
         )
         ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 8.dp) {
             Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Code Editor") })
@@ -91,6 +99,7 @@ fun DevToolsScreen(
             Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Git & GitHub") })
             Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Skills") })
             Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("Plugins & MCP") })
+            Tab(selected = selectedTab == 5, onClick = { selectedTab = 5 }, text = { Text("Cloud Workspace") }, modifier = Modifier.testTag("devtools_tab_cloud"))
         }
 
         when (selectedTab) {
@@ -99,6 +108,7 @@ fun DevToolsScreen(
             2 -> GitAndGitHubPane(viewModel)
             3 -> SkillsMarketplacePane(viewModel)
             4 -> PluginsAndMcpPane(viewModel)
+            5 -> CloudWorkspacePane(viewModel)
         }
     }
 }
@@ -457,5 +467,182 @@ private fun GitAndGitHubPane(viewModel: WorkstationViewModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CloudWorkspacePane(viewModel: WorkstationViewModel) {
+    val workspaces by viewModel.cloudWorkspaces.collectAsStateWithLifecycle()
+    val cloudLogs by viewModel.cloudLogs.collectAsStateWithLifecycle()
+    val cloudOutput by viewModel.cloudTerminalOutput.collectAsStateWithLifecycle()
+
+    var showAddDialog by remember { mutableStateOf(false) }
+    var remoteCmdInput by remember { mutableStateOf("") }
+    val primary = workspaces.firstOrNull { it.isConnected } ?: workspaces.firstOrNull()
+
+    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            SectionLabel(
+                text = "Cloud Coding Environments (${workspaces.size})",
+                trailing = {
+                    Button(
+                        onClick = { showAddDialog = true },
+                        modifier = Modifier.testTag("devtools_cloud_add_button")
+                    ) {
+                        Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("Add Server")
+                    }
+                }
+            )
+        }
+
+        if (workspaces.isEmpty()) {
+            item {
+                HairlinePanel {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.CloudQueue, contentDescription = null, tint = CyanAccent)
+                        Column {
+                            Text("No Cloud Coding Server Configured", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Connect an authenticated HTTPS DevOS/Docker runner or local bridge (127.0.0.1 / 10.0.2.2) to sync code, execute commands, install dependencies, run tests, and compile Gradle APKs remotely.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        items(workspaces, key = { it.id }) { ws ->
+            HairlinePanel {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(ws.name, style = MaterialTheme.typography.titleSmall)
+                        Text("${ws.serverUrl} · ${ws.containerImage}", style = MaterialTheme.typography.labelSmall, color = CyanAccent)
+                        Text("Workspace: ${ws.workspaceId} · Key: ${ws.tokenPreview.ifBlank { "None" }}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    StatusPill(
+                        if (ws.isConnected) "ONLINE (${ws.lastLatencyMs}ms)" else "OFFLINE",
+                        if (ws.isConnected) EmeraldPrimary else AmberWarn
+                    )
+                }
+                ws.lastError?.let {
+                    Spacer(Modifier.height(4.dp))
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = CoralError)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { viewModel.testCloudConnection(ws) }) { Text("Test") }
+                    OutlinedButton(onClick = { viewModel.syncActiveProjectToCloud(ws) }) {
+                        Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Text("Sync")
+                    }
+                    OutlinedButton(onClick = { viewModel.runCloudBuild(ws) }) {
+                        Icon(Icons.Outlined.Build, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Text("Build")
+                    }
+                    OutlinedButton(onClick = { viewModel.runCloudTests(ws) }) {
+                        Icon(Icons.Outlined.Science, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Text("Test")
+                    }
+                    OutlinedButton(onClick = { viewModel.fetchCloudLogs(ws) }) { Text("Logs") }
+                    IconButton(onClick = { viewModel.deleteCloudWorkspace(ws.id) }) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete cloud server")
+                    }
+                }
+            }
+        }
+
+        if (primary != null) {
+            item {
+                SectionLabel("Cloud Terminal (${primary.name})")
+                Spacer(Modifier.height(6.dp))
+                MonoCodeBlock(code = cloudOutput.takeLast(3500), language = "sh")
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = remoteCmdInput,
+                        onValueChange = { remoteCmdInput = it },
+                        label = { Text("Remote command (e.g. npm install, pytest, ./gradlew assembleDebug)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("cloud_terminal_input")
+                    )
+                    Button(
+                        onClick = {
+                            val cmd = remoteCmdInput
+                            remoteCmdInput = ""
+                            viewModel.runCloudCommand(primary, cmd)
+                        },
+                        enabled = remoteCmdInput.isNotBlank(),
+                        modifier = Modifier.testTag("cloud_terminal_run_button")
+                    ) {
+                        Icon(Icons.Outlined.PlayArrow, contentDescription = "Run remote command")
+                    }
+                }
+            }
+        }
+
+        if (cloudLogs.isNotEmpty()) {
+            item { SectionLabel("Recent Cloud Runs & Artifacts (${cloudLogs.size})") }
+            items(cloudLogs.take(10), key = { it.id }) { log ->
+                HairlinePanel {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("${log.operation}: ${log.commandOrPath}", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        StatusPill("${log.status} (${log.durationMs}ms)", if (log.status == "SUCCESS") EmeraldPrimary else CoralError)
+                    }
+                    Text(log.outputLog.take(300), style = MaterialTheme.typography.labelSmall)
+                    log.artifactUrl?.let { url ->
+                        Text("Artifact: $url", style = MaterialTheme.typography.labelSmall, color = CyanAccent)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        var name by remember { mutableStateOf("Cloud Build Runner") }
+        var url by remember { mutableStateOf("") }
+        var token by remember { mutableStateOf("") }
+        var wsId by remember { mutableStateOf("default") }
+        var image by remember { mutableStateOf("ubuntu-dev:24.04") }
+        var envJson by remember { mutableStateOf("{}") }
+
+        AlertDialog(
+            onDismissRequest = { showAddDialog = false },
+            title = { Text("Configure Cloud Coding Server") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Server Name") }, singleLine = true)
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("Server URL (https://... or http://10.0.2.2:8080)") },
+                        singleLine = true,
+                        modifier = Modifier.testTag("cloud_url_input")
+                    )
+                    OutlinedTextField(
+                        value = token,
+                        onValueChange = { token = it },
+                        label = { Text("Bearer Auth Token (Keystore Encrypted)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    OutlinedTextField(value = wsId, onValueChange = { wsId = it }, label = { Text("Workspace ID") }, singleLine = true)
+                    OutlinedTextField(value = image, onValueChange = { image = it }, label = { Text("Container Image") }, singleLine = true)
+                    OutlinedTextField(value = envJson, onValueChange = { envJson = it }, label = { Text("Encrypted Env Vars JSON") }, minLines = 2)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.saveCloudWorkspace(null, name, url, token, wsId, image, envJson)
+                        showAddDialog = false
+                    },
+                    enabled = url.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showAddDialog = false }) { Text("Cancel") } }
+        )
     }
 }

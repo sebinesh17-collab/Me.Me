@@ -10,6 +10,8 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
+import com.example.modules.background.BackgroundEngineMonitor
+import com.example.modules.core.database.CloudDao
 import com.example.modules.core.database.MemoryAndTelemetryDao
 import com.example.modules.core.database.ResourceSnapshotEntity
 import com.example.modules.core.database.SettingsDao
@@ -36,6 +38,7 @@ data class DeviceResourceState(
     val isLowRamSystem: Boolean = false,
     val appHeapUsedMb: Long = 0L,
     val appHeapMaxMb: Long = 0L,
+    val cpuLoadPercent: Int = 0,
     val thermalState: ThermalState = ThermalState.NORMAL,
     val batteryPercent: Int = 100,
     val batteryTempC: Float = 28.0f,
@@ -43,6 +46,9 @@ data class DeviceResourceState(
     val freeStorageMb: Long = 0L,
     val totalStorageMb: Long = 0L,
     val isNetworkOnline: Boolean = true,
+    val networkTransport: String = "Offline",
+    val backgroundWorkerStatus: String = "Standby",
+    val cloudConnected: Boolean = false,
     val concurrencyCap: Int = 1,
     val policyMessage: String = "Nominal — sequential low-RAM mode"
 )
@@ -64,12 +70,15 @@ data class StorageBreakdown(
 class ResourcePolicyEngine(
     private val context: Context,
     private val settingsDao: SettingsDao,
-    private val telemetryDao: MemoryAndTelemetryDao
+    private val telemetryDao: MemoryAndTelemetryDao,
+    private val cloudDao: CloudDao? = null
 ) {
     private val _state = MutableStateFlow(DeviceResourceState())
     val state: StateFlow<DeviceResourceState> = _state.asStateFlow()
 
     private var previousThermalState: ThermalState = ThermalState.NORMAL
+    private var lastWallTimeMs: Long = android.os.SystemClock.elapsedRealtime()
+    private var lastCpuTimeMs: Long = android.os.Process.getElapsedCpuTime()
 
     suspend fun refreshTelemetry(): DeviceResourceState = withContext(Dispatchers.IO) {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -81,6 +90,7 @@ class ResourcePolicyEngine(
         val runtime = Runtime.getRuntime()
         val appHeapUsedMb = (runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)
         val appHeapMaxMb = runtime.maxMemory() / (1024L * 1024L)
+        val cpuLoadPct = estimateCpuLoadPercent(runtime.availableProcessors().coerceAtLeast(1))
 
         // Battery info
         val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -108,11 +118,23 @@ class ResourcePolicyEngine(
         val freeStorageMb = stat.availableBytes / (1024L * 1024L)
         val totalStorageMb = stat.totalBytes / (1024L * 1024L)
 
-        // Connectivity
+        // Connectivity & Transport
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val net = cm?.activeNetwork
         val caps = cm?.getNetworkCapabilities(net)
         val isOnline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val transport = when {
+            caps == null -> "Offline"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            isOnline -> "Connected"
+            else -> "Offline"
+        }
+
+        val bgStatus = BackgroundEngineMonitor.status.value
+        val cloudConnected = runCatching { cloudDao?.getWorkspacesOnce()?.any { it.isConnected } == true }.getOrDefault(false)
 
         val settings = settingsDao.getSettingsOnce()
         val ramFloor = settings?.ramLowThresholdMb ?: 250
@@ -135,7 +157,7 @@ class ResourcePolicyEngine(
             isLowRamMeasured -> "Low RAM (${availRamMb}MB free) — new agents gated"
             !isCharging && batteryPct < batFloor -> "Battery ${batteryPct}% (< ${batFloor}%) — conserving power"
             freeStorageMb < 500L -> "Low storage (${freeStorageMb}MB free) — cleanup advised"
-            else -> "Healthy (${availRamMb}MB RAM free · sequential cap $effectiveCap)"
+            else -> "Healthy (${availRamMb}MB RAM free · $transport · cap $effectiveCap)"
         }
 
         val snapshot = DeviceResourceState(
@@ -144,6 +166,7 @@ class ResourcePolicyEngine(
             isLowRamSystem = memInfo.lowMemory || totalRamMb <= 3500L,
             appHeapUsedMb = appHeapUsedMb,
             appHeapMaxMb = appHeapMaxMb,
+            cpuLoadPercent = cpuLoadPct,
             thermalState = resolvedThermal,
             batteryPercent = batteryPct,
             batteryTempC = batteryTempC,
@@ -151,6 +174,9 @@ class ResourcePolicyEngine(
             freeStorageMb = freeStorageMb,
             totalStorageMb = totalStorageMb,
             isNetworkOnline = isOnline,
+            networkTransport = transport,
+            backgroundWorkerStatus = bgStatus.workerStatus,
+            cloudConnected = cloudConnected,
             concurrencyCap = effectiveCap,
             policyMessage = policyMsg
         )
@@ -169,6 +195,21 @@ class ResourcePolicyEngine(
             )
         )
         snapshot
+    }
+
+    private fun estimateCpuLoadPercent(cores: Int): Int {
+        val nowWall = android.os.SystemClock.elapsedRealtime()
+        val nowCpu = android.os.Process.getElapsedCpuTime()
+        val wallDelta = (nowWall - lastWallTimeMs).coerceAtLeast(1L)
+        val cpuDelta = (nowCpu - lastCpuTimeMs).coerceAtLeast(0L)
+        lastWallTimeMs = nowWall
+        lastCpuTimeMs = nowCpu
+        val processPct = ((cpuDelta.toFloat() / (wallDelta * cores)) * 100f).toInt()
+        if (processPct > 0) return processPct.coerceIn(1, 100)
+        val loadAvg = runCatching {
+            File("/proc/loadavg").takeIf { it.exists() }?.readText()?.trim()?.split(" ")?.firstOrNull()?.toFloatOrNull()
+        }.getOrNull()
+        return if (loadAvg != null) ((loadAvg / cores) * 100f).toInt().coerceIn(1, 100) else 0
     }
 
     private fun readHardwareThermalState(batteryTempC: Float): ThermalState {

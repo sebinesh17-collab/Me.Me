@@ -4,6 +4,7 @@ import com.example.modules.aiprovider.AIProviderClient
 import com.example.modules.aiprovider.ChatPromptMessage
 import com.example.modules.aiprovider.StreamChunk
 import com.example.modules.core.database.AIProviderDao
+import com.example.modules.core.database.APIUsageEntity
 import com.example.modules.core.database.AgentDao
 import com.example.modules.core.database.AgentEntity
 import com.example.modules.core.database.AgentTaskEntity
@@ -16,12 +17,16 @@ import com.example.modules.core.database.SettingsDao
 import com.example.modules.core.database.TaskCheckpointEntity
 import com.example.modules.modelrouter.ChatMode
 import com.example.modules.modelrouter.ModelRouter
+import com.example.modules.modelrouter.RoutingDecision
 import com.example.modules.modelrouter.RoutingRequest
 import com.example.modules.resource.ResourcePolicyEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,11 +34,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+data class AgentExecutionResult(
+    val taskId: String,
+    val agentId: String,
+    val agentName: String,
+    val status: String,
+    val output: String,
+    val error: String?,
+    val durationMs: Long,
+    val providerUsed: String? = null
+)
+
+data class AgentExecutionMonitorSnapshot(
+    val task: AgentTaskEntity,
+    val agent: AgentEntity?,
+    val latestCheckpoint: TaskCheckpointEntity?
+)
 
 class AgentOrchestrator(
     private val agentDao: AgentDao,
@@ -47,6 +70,7 @@ class AgentOrchestrator(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningJobs = ConcurrentHashMap<String, Job>()
+    private val recentTaskSignatures = ConcurrentHashMap<String, Long>()
 
     private val _isEmergencyStopped = MutableStateFlow(false)
     val isEmergencyStopped: StateFlow<Boolean> = _isEmergencyStopped.asStateFlow()
@@ -55,10 +79,273 @@ class AgentOrchestrator(
     fun observeTeams(): Flow<List<AgentTeamEntity>> = agentDao.observeTeams()
     fun observeTasks(): Flow<List<AgentTaskEntity>> = agentDao.observeTasks()
 
-    suspend fun saveAgent(agent: AgentEntity) = agentDao.upsertAgent(agent)
+    // --- Centralized Sub-Agent Execution API (Phase 5) ---
+
+    suspend fun createAgent(
+        name: String,
+        role: String,
+        description: String,
+        instructions: String,
+        allowedTools: List<String> = listOf("read_file", "list_files", "search_code", "query_memory"),
+        filePermissions: String = "WORKSPACE_WRITE",
+        approvalPolicy: String = "REQUIRE_FOR_WRITE",
+        priority: Int = 6,
+        maxRetries: Int = 2,
+        timeLimitSeconds: Int = 300
+    ): AgentEntity {
+        val agent = AgentEntity(
+            id = "agent_custom_" + UUID.randomUUID().toString().take(8),
+            name = name.trim(),
+            role = role.trim(),
+            description = description.trim(),
+            instructions = instructions.trim(),
+            isBuiltIn = false,
+            allowedToolsJson = JSONArray(allowedTools).toString(),
+            filePermissions = filePermissions,
+            approvalPolicy = approvalPolicy,
+            priority = priority.coerceIn(1, 10),
+            maxRetries = maxRetries.coerceIn(0, 5),
+            timeLimitSeconds = timeLimitSeconds.coerceIn(15, 1800)
+        )
+        registerAgent(agent)
+        return agent
+    }
+
+    suspend fun registerAgent(agent: AgentEntity) {
+        require(agent.name.isNotBlank()) { "Agent name cannot be blank" }
+        agentDao.upsertAgent(agent)
+        log("INFO", "agent-api", "Registered agent '${agent.name}' (${agent.role})")
+    }
+
+    suspend fun saveAgent(agent: AgentEntity) = registerAgent(agent)
     suspend fun deleteCustomAgent(id: String) = agentDao.deleteCustomAgent(id)
     suspend fun saveTeam(team: AgentTeamEntity) = agentDao.upsertTeam(team)
     suspend fun deleteTeam(id: String) = agentDao.deleteTeam(id)
+
+    suspend fun assignTask(
+        agentId: String,
+        title: String,
+        input: String,
+        projectId: String? = null,
+        parentTaskId: String? = null
+    ): AgentTaskEntity {
+        val cleanInput = input.trim()
+        require(cleanInput.isNotEmpty()) { "Task input cannot be empty" }
+        val agent = agentDao.getAgent(agentId) ?: error("Agent '$agentId' is not registered")
+        val task = AgentTaskEntity(
+            id = "task_" + UUID.randomUUID().toString().take(8),
+            parentTaskId = parentTaskId,
+            agentId = agent.id,
+            projectId = projectId ?: agent.projectScopeId,
+            title = title.ifBlank { "${agent.name} Task" },
+            input = cleanInput,
+            executionPlanJson = JSONArray(
+                listOf(
+                    "1. Validate input & inspect approved project context",
+                    "2. Execute reasoning with fallback provider resilience",
+                    "3. Validate output & persist checkpoint + memory"
+                )
+            ).toString(),
+            totalSteps = 3,
+            status = "QUEUED"
+        )
+        agentDao.upsertTask(task)
+        return task
+    }
+
+    suspend fun executeAgent(
+        agentId: String,
+        title: String,
+        input: String,
+        projectId: String? = null,
+        parentTaskId: String? = null,
+        awaitCompletion: Boolean = true
+    ): AgentExecutionResult {
+        val agent = agentDao.getAgent(agentId) ?: error("Agent '$agentId' not found")
+        val task = assignTask(agent.id, title, input, projectId, parentTaskId)
+        val start = System.currentTimeMillis()
+        if (awaitCompletion) {
+            executeTaskLifecycle(task, agent)
+            val done = agentDao.getTask(task.id) ?: task
+            return AgentExecutionResult(
+                taskId = done.id,
+                agentId = agent.id,
+                agentName = agent.name,
+                status = done.status,
+                output = done.output,
+                error = done.error,
+                durationMs = System.currentTimeMillis() - start
+            )
+        } else {
+            val job = scope.launch { executeTaskLifecycle(task, agent) }
+            runningJobs[task.id] = job
+            return AgentExecutionResult(
+                taskId = task.id,
+                agentId = agent.id,
+                agentName = agent.name,
+                status = "QUEUED",
+                output = "",
+                error = null,
+                durationMs = 0L
+            )
+        }
+    }
+
+    suspend fun delegateTask(
+        fromAgentId: String,
+        toAgentId: String,
+        parentTaskId: String?,
+        title: String,
+        input: String,
+        projectId: String?,
+        awaitCompletion: Boolean = true
+    ): AgentExecutionResult {
+        val caller = agentDao.getAgent(fromAgentId)
+        val target = agentDao.getAgent(toAgentId)
+            ?: agentDao.getAgentsOnce().firstOrNull {
+                it.name.contains(toAgentId, ignoreCase = true) || it.role.contains(toAgentId, ignoreCase = true)
+            }
+            ?: error("Target sub-agent '$toAgentId' not found")
+        val sharedContext = shareApprovedProjectContext(projectId, target.id)
+        val enrichedInput = buildString {
+            if (caller != null) append("Delegated by: ${caller.name} (${caller.role})\n")
+            append("Objective: $input\n\n")
+            append("Approved Context:\n$sharedContext")
+        }
+        log("INFO", "agent-delegation", "${caller?.name ?: fromAgentId} -> ${target.name}: $title")
+        return executeAgent(
+            agentId = target.id,
+            title = title,
+            input = enrichedInput,
+            projectId = projectId,
+            parentTaskId = parentTaskId,
+            awaitCompletion = awaitCompletion
+        )
+    }
+
+    suspend fun executeMultipleAgents(
+        assignments: List<Triple<String, String, String>>, // (agentId, title, input)
+        projectId: String?,
+        allowLimitedParallel: Boolean = false
+    ): List<AgentExecutionResult> = coroutineScope {
+        val policy = resourcePolicyEngine.refreshTelemetry()
+        val parallelCap = if (allowLimitedParallel && policy.concurrencyCap >= 2) 2 else 1
+        if (parallelCap <= 1) {
+            assignments.map { (agentId, title, input) ->
+                if (_isEmergencyStopped.value) {
+                    AgentExecutionResult("cancelled", agentId, agentId, "CANCELLED", "", "Emergency stop active", 0L)
+                } else {
+                    executeAgent(agentId, title, input, projectId, awaitCompletion = true)
+                }
+            }
+        } else {
+            val results = mutableListOf<AgentExecutionResult>()
+            assignments.chunked(parallelCap).forEach { batch ->
+                val batchResults = batch.map { (agentId, title, input) ->
+                    async { executeAgent(agentId, title, input, projectId, awaitCompletion = true) }
+                }.awaitAll()
+                results.addAll(batchResults)
+            }
+            results
+        }
+    }
+
+    suspend fun monitorExecution(taskId: String): AgentExecutionMonitorSnapshot? {
+        val task = agentDao.getTask(taskId) ?: return null
+        val agent = agentDao.getAgent(task.agentId)
+        val cp = agentDao.getLatestCheckpoint(taskId)
+        return AgentExecutionMonitorSnapshot(task, agent, cp)
+    }
+
+    suspend fun receiveResults(taskId: String): AgentExecutionResult? {
+        val task = agentDao.getTask(taskId) ?: return null
+        val agent = agentDao.getAgent(task.agentId)
+        return AgentExecutionResult(
+            taskId = task.id,
+            agentId = task.agentId,
+            agentName = agent?.name ?: task.agentId,
+            status = task.status,
+            output = task.output,
+            error = task.error,
+            durationMs = (task.updatedAt - task.createdAt).coerceAtLeast(0L)
+        )
+    }
+
+    suspend fun retryFailedTask(taskId: String): AgentExecutionResult? {
+        val task = agentDao.getTask(taskId) ?: return null
+        val agent = agentDao.getAgent(task.agentId) ?: return null
+        if (task.retryCount >= agent.maxRetries.coerceAtLeast(1)) {
+            val err = "Retry limit reached (${task.retryCount}/${agent.maxRetries})"
+            agentDao.upsertTask(task.copy(error = err, checkpointSummary = err, updatedAt = System.currentTimeMillis()))
+            return receiveResults(taskId)
+        }
+        val diagnosticInput = if (!task.error.isNullOrBlank()) {
+            "${task.input}\n\n[Previous Attempt Error — Analyze & Correct]: ${task.error}"
+        } else task.input
+        val updated = task.copy(
+            input = diagnosticInput,
+            status = "QUEUED",
+            error = null,
+            retryCount = task.retryCount + 1,
+            checkpointSummary = "Retry #${task.retryCount + 1} with error analysis",
+            updatedAt = System.currentTimeMillis()
+        )
+        agentDao.upsertTask(updated)
+        executeTaskLifecycle(updated, agent)
+        return receiveResults(taskId)
+    }
+
+    suspend fun shareApprovedProjectContext(projectId: String?, targetAgentId: String): String {
+        val memories = if (!projectId.isNullOrBlank()) {
+            telemetryDao.getScopedMemory("PROJECT", projectId, 6)
+        } else {
+            telemetryDao.searchMemoryProgressive("", 4)
+        }
+        val profile = if (!projectId.isNullOrBlank()) {
+            telemetryDao.getProjectMemoryProfile(projectId)
+        } else null
+        val fileList = if (!projectId.isNullOrBlank()) {
+            val dir = File(projectsBaseDir, projectId)
+            if (dir.exists()) {
+                dir.walkTopDown().maxDepth(3)
+                    .filter { it.isFile && !it.path.contains(".devos-git") && !it.name.endsWith(".env") && !it.name.contains("secret", true) }
+                    .take(30)
+                    .map { it.relativeTo(dir).path }
+                    .joinToString(", ")
+            } else "Workspace directory empty"
+        } else "No project attached"
+
+        val redactedMemories = memories.joinToString("\n") {
+            "- ${it.title}: ${redactSecrets(it.content.take(260))}"
+        }.ifBlank { "None" }
+
+        return buildString {
+            append("Target Agent: $targetAgentId\n")
+            append("Project Files: $fileList\n")
+            profile?.let {
+                append("Languages: ${it.languagesJson} | Frameworks: ${it.frameworksJson} | Build: ${it.lastBuildStatus}\n")
+                if (it.dependenciesJson != "[]") append("Dependencies: ${it.dependenciesJson}\n")
+                if (it.knownBugsJson != "[]") append("Known Issues: ${it.knownBugsJson}\n")
+            }
+            append("Scoped Memories:\n$redactedMemories")
+        }
+    }
+
+    fun hasToolPermission(agent: AgentEntity, toolName: String): Boolean {
+        val allowed = parseAllowedTools(agent)
+        if (allowed.isEmpty()) return true
+        if (toolName in allowed) return true
+        // Write tools require WORKSPACE_WRITE or FULL_PROMPTED permission
+        if (toolName in listOf("write_file", "patch_file", "delete_file", "git_commit") && agent.filePermissions == "READ_ONLY") {
+            return false
+        }
+        return true
+    }
+
+    fun parseAllowedTools(agent: AgentEntity): List<String> = runCatching {
+        val arr = JSONArray(agent.allowedToolsJson)
+        (0 until arr.length()).map { arr.getString(it) }
+    }.getOrDefault(emptyList())
 
     fun enqueueAndRunTask(
         agent: AgentEntity,
@@ -77,9 +364,9 @@ class AgentOrchestrator(
             input = input,
             executionPlanJson = JSONArray(
                 listOf(
-                    "1. Inspect constraints & scoped context",
-                    "2. Execute reasoning / workspace analysis",
-                    "3. Verify output & save checkpoint"
+                    "1. Inspect constraints & approved project context",
+                    "2. Execute reasoning with fallback providers",
+                    "3. Validate output & save checkpoint"
                 )
             ).toString(),
             totalSteps = 3,
@@ -129,7 +416,31 @@ class AgentOrchestrator(
     private suspend fun executeTaskLifecycle(initialTask: AgentTaskEntity, agent: AgentEntity) {
         var current = initialTask
         try {
-            // Check resource guard before starting
+            // Input validation
+            if (current.input.isBlank()) {
+                agentDao.upsertTask(
+                    current.copy(status = "FAILED", error = "Input validation failed: blank task prompt", updatedAt = System.currentTimeMillis())
+                )
+                return
+            }
+
+            // Duplicate task guard (identical agent + input within 12 seconds unless explicit retry)
+            val signature = "${agent.id}:${current.projectId}:${current.input.trim().hashCode()}"
+            val now = System.currentTimeMillis()
+            val prevTs = recentTaskSignatures[signature]
+            if (prevTs != null && (now - prevTs) < 12_000L && current.retryCount == 0 && current.permissionState != "OWNER_APPROVED") {
+                current = current.copy(
+                    status = "PAUSED",
+                    checkpointSummary = "Duplicate task guard triggered — wait or approve to re-run",
+                    updatedAt = now
+                )
+                agentDao.upsertTask(current)
+                log("WARN", "loop-guard", "Duplicate task prevented for ${agent.name}: ${current.title}")
+                return
+            }
+            recentTaskSignatures[signature] = now
+
+            // Resource guard before starting
             val policyCheck = resourcePolicyEngine.canScheduleAgent(runningJobs.size)
             if (!policyCheck.allowed) {
                 current = current.copy(
@@ -145,16 +456,17 @@ class AgentOrchestrator(
             agentDao.upsertAgent(agent.copy(status = "RUNNING", currentTaskSummary = current.title, lastActiveAt = System.currentTimeMillis()))
 
             // Step 1: Context & Workspace Inspection + Checkpoint
-            current = current.copy(status = "RUNNING", currentStep = 1, checkpointSummary = "Inspecting context", updatedAt = System.currentTimeMillis())
+            current = current.copy(status = "RUNNING", currentStep = 1, checkpointSummary = "Inspecting approved project context", updatedAt = System.currentTimeMillis())
             agentDao.upsertTask(current)
-            val contextSummary = gatherProjectAndMemoryContext(current.projectId, current.input)
+            val contextSummary = shareApprovedProjectContext(current.projectId, agent.id)
             saveCheckpoint(current.id, 1, JSONObject().put("contextLen", contextSummary.length).toString())
 
             if (_isEmergencyStopped.value) return
 
             // Step 2: Check approval policy if task implies write/execution
             val needsApproval = agent.approvalPolicy == "ALWAYS_ASK" &&
-                (current.input.contains("write", true) || current.input.contains("delete", true) || current.input.contains("commit", true))
+                (current.input.contains("write", true) || current.input.contains("delete", true) ||
+                    current.input.contains("commit", true) || current.input.contains("deploy", true))
             if (needsApproval && current.permissionState != "OWNER_APPROVED") {
                 current = current.copy(
                     status = "AWAITING_APPROVAL",
@@ -177,14 +489,14 @@ class AgentOrchestrator(
                 return
             }
 
-            // Step 2: AI Provider Execution (if configured) or Local Structured Inspection
+            // Step 2: AI Provider Execution with Fallback Chain + Time Budget
             current = current.copy(currentStep = 2, checkpointSummary = "Executing agent reasoning", updatedAt = System.currentTimeMillis())
             agentDao.upsertTask(current)
 
             val providers = providerDao.getProvidersOnce()
             val models = providerDao.getModelsOnce()
             val settings = settingsDao.getSettingsOnce()
-            val decision = modelRouter.selectModel(
+            val chain = modelRouter.selectModelChain(
                 RoutingRequest(
                     mode = ChatMode.AGENT,
                     estimatedContextTokens = 2048,
@@ -197,36 +509,34 @@ class AgentOrchestrator(
                 settings
             )
 
-            val resultText: String = if (decision.provider != null && decision.model != null) {
-                val sb = StringBuilder()
-                var streamErr: String? = null
+            val timeBudgetMs = agent.timeLimitSeconds.coerceIn(15, 900) * 1000L
+            val resultText: String = if (chain.isNotEmpty()) {
                 val prompt = listOf(
                     ChatPromptMessage(
                         role = "system",
-                        content = "You are ${agent.name} (${agent.role}). ${agent.instructions}\nApproval Policy: ${agent.approvalPolicy}."
+                        content = "You are ${agent.name} (${agent.role}). ${agent.instructions}\n" +
+                            "File Permissions: ${agent.filePermissions} | Approval Policy: ${agent.approvalPolicy}."
                     ),
                     ChatPromptMessage(
                         role = "user",
                         content = "Task: ${current.input}\n\nWorkspace & Memory Context:\n$contextSummary"
                     )
                 )
-                aiClient.streamCompletion(decision.provider, decision.model, prompt, maxTokens = agent.maxTokens).collect { chunk ->
-                    when (chunk) {
-                        is StreamChunk.Delta -> sb.append(chunk.text)
-                        is StreamChunk.Error -> streamErr = chunk.message
-                        is StreamChunk.Completed -> Unit
-                    }
-                }
-                if (streamErr != null && sb.isEmpty()) {
-                    throw IllegalStateException(streamErr)
-                }
-                sb.toString()
+                val out = withTimeoutOrNull(timeBudgetMs) {
+                    executeWithFallbackChain(chain, prompt, agent.maxTokens)
+                } ?: error("Agent time budget exceeded (${agent.timeLimitSeconds}s)")
+                out
             } else {
                 buildLocalDeterministicReport(agent, current, contextSummary)
             }
 
+            // Output validation
+            if (resultText.isBlank()) {
+                error("Output validation failed: empty response received from AI provider")
+            }
+
             saveCheckpoint(current.id, 2, JSONObject().put("outputPreview", resultText.take(400)).toString())
-            delay(150)
+            delay(100)
 
             // Step 3: Verification & Memory Persistence
             current = current.copy(
@@ -251,30 +561,96 @@ class AgentOrchestrator(
             )
             log("INFO", "agent-orchestrator", "Task ${current.id} completed by ${agent.name}")
         } catch (t: Throwable) {
-            agentDao.upsertTask(
-                current.copy(
-                    status = "FAILED",
-                    error = t.message ?: "Execution failed",
-                    updatedAt = System.currentTimeMillis()
-                )
+            val errMsg = t.message ?: "Execution failed"
+            val updated = current.copy(
+                status = "FAILED",
+                error = errMsg,
+                checkpointSummary = "Failed (retry ${current.retryCount}/${agent.maxRetries}): ${errMsg.take(80)}",
+                updatedAt = System.currentTimeMillis()
             )
-            agentDao.upsertAgent(agent.copy(status = "ERROR", currentTaskSummary = t.message))
-            log("ERROR", "agent-orchestrator", "Task ${current.id} failed: ${t.message}")
+            agentDao.upsertTask(updated)
+            agentDao.upsertAgent(agent.copy(status = "ERROR", currentTaskSummary = errMsg.take(120)))
+            log("ERROR", "agent-orchestrator", "Task ${current.id} failed: $errMsg")
+
+            // Automatic retry with error analysis if retries remain and emergency stop is off
+            if (!_isEmergencyStopped.value && updated.retryCount < agent.maxRetries && !errMsg.contains("budget exceeded", true)) {
+                log("INFO", "agent-orchestrator", "Auto-retrying task ${updated.id} with error diagnosis...")
+                retryFailedTask(updated.id)
+            }
         } finally {
             runningJobs.remove(current.id)
         }
     }
 
-    private suspend fun gatherProjectAndMemoryContext(projectId: String?, query: String): String {
-        val memories = telemetryDao.searchMemoryProgressive(query.take(40), limit = 5)
-        val memBlock = if (memories.isEmpty()) "None" else memories.joinToString("\n") { "- ${it.title}: ${it.content.take(240)}" }
-        val fileBlock = if (!projectId.isNullOrBlank()) {
-            val dir = File(projectsBaseDir, projectId)
-            if (dir.exists()) {
-                dir.walkTopDown().maxDepth(3).filter { it.isFile }.take(25).map { it.relativeTo(dir).path }.joinToString(", ")
-            } else "Project directory empty"
-        } else "No project attached"
-        return "Project files: $fileBlock\nRelevant memories:\n$memBlock"
+    private suspend fun executeWithFallbackChain(
+        chain: List<RoutingDecision>,
+        prompt: List<ChatPromptMessage>,
+        maxTokens: Int
+    ): String {
+        var lastErr = "No providers succeeded"
+        for ((idx, decision) in chain.withIndex()) {
+            val provider = decision.provider ?: continue
+            val model = decision.model ?: continue
+            val sb = StringBuilder()
+            var streamErr: String? = null
+            var promptTokens = 0
+            var completionTokens = 0
+            var latencyMs = 0L
+            var rateRemaining: Int? = null
+
+            aiClient.streamCompletion(provider, model, prompt, maxTokens = maxTokens).collect { chunk ->
+                when (chunk) {
+                    is StreamChunk.Delta -> sb.append(chunk.text)
+                    is StreamChunk.Completed -> {
+                        if (sb.isEmpty() && chunk.fullText.isNotEmpty()) sb.append(chunk.fullText)
+                        promptTokens = chunk.promptTokens
+                        completionTokens = chunk.completionTokens
+                        latencyMs = chunk.latencyMs
+                        rateRemaining = chunk.rateLimitRemaining
+                    }
+                    is StreamChunk.Error -> streamErr = chunk.message
+                }
+            }
+
+            val cost = (promptTokens / 1000.0) * model.inputCostPer1kUsd + (completionTokens / 1000.0) * model.outputCostPer1kUsd
+            providerDao.insertUsage(
+                APIUsageEntity(
+                    id = UUID.randomUUID().toString(),
+                    providerId = provider.id,
+                    modelId = model.id,
+                    promptTokens = promptTokens,
+                    completionTokens = completionTokens,
+                    estimatedCostUsd = cost,
+                    latencyMs = latencyMs,
+                    success = streamErr == null || sb.isNotEmpty(),
+                    errorMessage = streamErr
+                )
+            )
+            providerDao.upsert(
+                provider.copy(
+                    rateLimitRemaining = rateRemaining ?: provider.rateLimitRemaining,
+                    lastError = streamErr
+                )
+            )
+
+            if (sb.isNotEmpty()) {
+                if (idx > 0) {
+                    log("INFO", "model-failover", "Succeeded via fallback provider ${provider.name} (${model.displayName})")
+                }
+                return sb.toString()
+            }
+            lastErr = streamErr ?: "Empty output from ${provider.name}"
+            log("WARN", "model-failover", "Provider ${provider.name} failed ($lastErr); trying next fallback...")
+        }
+        throw IllegalStateException(lastErr)
+    }
+
+    private fun redactSecrets(text: String): String {
+        return text
+            .replace(Regex("(sk-[A-Za-z0-9_-]{10,})"), "[REDACTED_KEY]")
+            .replace(Regex("(AIza[A-Za-z0-9_-]{10,})"), "[REDACTED_KEY]")
+            .replace(Regex("(ghp_[A-Za-z0-9]{10,})"), "[REDACTED_TOKEN]")
+            .replace(Regex("(?i)(bearer\\s+)[A-Za-z0-9._-]{12,}"), "$1[REDACTED]")
     }
 
     private fun buildLocalDeterministicReport(agent: AgentEntity, task: AgentTaskEntity, contextSummary: String): String {
@@ -304,7 +680,9 @@ class AgentOrchestrator(
         }
     }
 
-    suspend fun cancelTask(taskId: String) {
+    suspend fun cancelTask(taskId: String) = cancelExecution(taskId)
+
+    suspend fun cancelExecution(taskId: String) {
         runningJobs.remove(taskId)?.cancel()
         val task = agentDao.getTask(taskId) ?: return
         agentDao.upsertTask(task.copy(status = "CANCELLED", updatedAt = System.currentTimeMillis()))

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -57,14 +58,19 @@ import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -362,6 +368,52 @@ fun ChatScreen(
                 }
             }
 
+            // Owner Approval Gate Banner for risky agent operations
+            state.pendingApproval?.let { approval ->
+                Surface(
+                    color = AmberWarn.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AmberWarn),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.Security, contentDescription = null, tint = AmberWarn, modifier = Modifier.size(18.dp))
+                            Text("Owner Approval Required: ${approval.toolName}", style = MaterialTheme.typography.titleSmall, color = AmberWarn)
+                        }
+                        Text("${approval.reason}\nTarget: ${approval.argsSummary}", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { viewModel.approvePendingTool(true) },
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                                modifier = Modifier.testTag("chat_approve_tool_button")
+                            ) { Text("Approve") }
+                            TextButton(
+                                onClick = { viewModel.approvePendingTool(false) },
+                                modifier = Modifier.testTag("chat_deny_tool_button")
+                            ) { Text("Deny", color = CoralError) }
+                        }
+                    }
+                }
+            }
+
+            // Transient Control Banner
+            state.statusBanner?.let { banner ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(CyanAccent.copy(alpha = 0.1f))
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(banner, style = MaterialTheme.typography.labelSmall, color = CyanAccent, modifier = Modifier.weight(1f))
+                    IconButton(onClick = viewModel::clearBanner, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Dismiss banner", modifier = Modifier.size(14.dp))
+                    }
+                }
+            }
+
             // Message Thread
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (state.messages.isEmpty() && !state.isStreaming) {
@@ -586,6 +638,33 @@ fun ChatScreen(
                             modifier = Modifier.testTag("chat_voice_button")
                         ) {
                             Icon(Icons.Outlined.Mic, contentDescription = "Voice input")
+                        }
+                        if (state.runningTasksCount > 0) {
+                            AssistChip(
+                                onClick = viewModel::pauseAllAgents,
+                                label = { Text("Pause (${state.runningTasksCount})", style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = { Icon(Icons.Outlined.Pause, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                modifier = Modifier.testTag("chat_pause_agents_button")
+                            )
+                        }
+                        if (state.unfinishedTasksCount > 0 && !state.isStreaming) {
+                            AssistChip(
+                                onClick = viewModel::continueLastInterruptedTask,
+                                label = { Text("Resume (${state.unfinishedTasksCount})", style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = { Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp), tint = EmeraldPrimary) },
+                                modifier = Modifier.testTag("chat_resume_tasks_button")
+                            )
+                        }
+                        if (state.cloudWorkspaces.isNotEmpty() && state.activeProjectId != null) {
+                            AssistChip(
+                                onClick = viewModel::syncActiveProjectToCloud,
+                                label = { Text("Cloud Sync", style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = { Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(14.dp), tint = CyanAccent) },
+                                modifier = Modifier.testTag("chat_cloud_sync_button")
+                            )
+                        }
+                        state.activeProjectMemory?.let { mem ->
+                            StatusPill("${mem.lastBuildStatus} · ${mem.completionPct}%", EmeraldPrimary)
                         }
                     }
 

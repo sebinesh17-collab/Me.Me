@@ -61,6 +61,7 @@ fun ProjectsScreen(
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val selectedId by viewModel.selectedProjectId.collectAsStateWithLifecycle()
     val files by viewModel.activeProjectFiles.collectAsStateWithLifecycle()
+    val memoryProfiles by viewModel.projectMemoryProfiles.collectAsStateWithLifecycle()
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var autonomousDirective by remember {
@@ -117,13 +118,16 @@ fun ProjectsScreen(
                 }
                 Box(modifier = Modifier.weight(0.6f).fillMaxHeight()) {
                     activeProject?.let { proj ->
+                        val memProfile = memoryProfiles.firstOrNull { it.projectId == proj.id }
                         ProjectDetailPane(
                             project = proj,
+                            memoryProfile = memProfile,
                             files = files,
                             directive = autonomousDirective,
                             onDirectiveChange = { autonomousDirective = it },
                             onImportFile = { importFileLauncher.launch(arrayOf("*/*")) },
                             onOpenFile = { path -> onOpenFileInEditor(proj, path) },
+                            onReindexMemory = viewModel::analyzeActiveProjectMemory,
                             onRunAutonomous = { viewModel.runAutonomousProjectPipeline(proj, autonomousDirective) }
                         )
                     }
@@ -145,13 +149,16 @@ fun ProjectsScreen(
                 }
                 activeProject?.let { proj ->
                     item("active_project_detail") {
+                        val memProfile = memoryProfiles.firstOrNull { it.projectId == proj.id }
                         ProjectDetailPane(
                             project = proj,
+                            memoryProfile = memProfile,
                             files = files,
                             directive = autonomousDirective,
                             onDirectiveChange = { autonomousDirective = it },
                             onImportFile = { importFileLauncher.launch(arrayOf("*/*")) },
                             onOpenFile = { path -> onOpenFileInEditor(proj, path) },
+                            onReindexMemory = viewModel::analyzeActiveProjectMemory,
                             onRunAutonomous = { viewModel.runAutonomousProjectPipeline(proj, autonomousDirective) }
                         )
                     }
@@ -225,14 +232,42 @@ private fun ProjectRowPanel(
 @Composable
 private fun ProjectDetailPane(
     project: ProjectEntity,
+    memoryProfile: com.example.modules.core.database.ProjectMemoryProfileEntity?,
     files: List<com.example.modules.core.database.ProjectFileEntity>,
     directive: String,
     onDirectiveChange: (String) -> Unit,
     onImportFile: () -> Unit,
     onOpenFile: (String) -> Unit,
+    onReindexMemory: () -> Unit,
     onRunAutonomous: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionLabel(
+            text = "Project Memory Index",
+            trailing = {
+                OutlinedButton(onClick = onReindexMemory) { Text("Re-Index") }
+            }
+        )
+        HairlinePanel {
+            if (memoryProfile == null) {
+                Text("Tap Re-Index to scan languages, frameworks, dependencies, and static diagnostics.", style = MaterialTheme.typography.bodySmall)
+            } else {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Completion: ${memoryProfile.completionPct}%", style = MaterialTheme.typography.titleSmall, color = CyanAccent)
+                    StatusPill(memoryProfile.lastBuildStatus, EmeraldPrimary)
+                }
+                Spacer(Modifier.height(4.dp))
+                Text("Languages: ${memoryProfile.languagesJson}", style = MaterialTheme.typography.labelSmall)
+                if (memoryProfile.frameworksJson != "[]") {
+                    Text("Frameworks: ${memoryProfile.frameworksJson}", style = MaterialTheme.typography.labelSmall)
+                }
+                Text(memoryProfile.buildConfigSummary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (memoryProfile.knownBugsJson != "[]") {
+                    Text("Known Diagnostics: ${memoryProfile.knownBugsJson.take(220)}", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
         SectionLabel("Autonomous Project Pipeline")
         HairlinePanel {
             OutlinedTextField(

@@ -404,3 +404,61 @@ data class BackupEntity(
     val includesSecrets: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "cloud_workspaces")
+data class CloudWorkspaceEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val serverUrl: String,
+    val encryptedAuthToken: String = "",
+    val tokenPreview: String = "",
+    val workspaceId: String = "default",
+    val containerImage: String = "ubuntu-dev:24.04",
+    val envVarsEncryptedJson: String = "{}",
+    val isConnected: Boolean = false,
+    val lastLatencyMs: Long = 0L,
+    val lastSyncAt: Long? = null,
+    val lastError: String? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "cloud_execution_logs")
+data class CloudExecutionLogEntity(
+    @PrimaryKey val id: String,
+    val workspaceId: String,
+    val projectId: String? = null,
+    val operation: String, // SYNC, EXEC, BUILD, TEST, GIT, ARTIFACT
+    val commandOrPath: String,
+    val exitCode: Int = 0,
+    val outputLog: String,
+    val artifactUrl: String? = null,
+    val durationMs: Long = 0L,
+    val status: String, // SUCCESS, ERROR, RUNNING
+    val executedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "project_memory_profiles")
+data class ProjectMemoryProfileEntity(
+    @PrimaryKey val projectId: String,
+    val languagesJson: String = "[]",
+    val frameworksJson: String = "[]",
+    val dependenciesJson: String = "[]",
+    val buildConfigSummary: String = "",
+    val knownBugsJson: String = "[]",
+    val decisionsSummary: String = "",
+    val lastBuildStatus: String = "NOT_RUN",
+    val completionPct: Int = 0,
+    val lastIndexedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "workflow_schedules")
+data class WorkflowScheduleEntity(
+    @PrimaryKey val id: String,
+    val workflowId: String,
+    val triggerType: String = "INTERVAL", // INTERVAL, PROJECT_SAVE, TASK_COMPLETE
+    val intervalMinutes: Long = 60L,
+    val isEnabled: Boolean = true,
+    val lastRunAt: Long? = null,
+    val lastStatus: String = "IDLE"
+)
+

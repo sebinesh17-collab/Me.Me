@@ -3,6 +3,7 @@ package com.example.modules.workflow
 import com.example.modules.aiprovider.AIProviderClient
 import com.example.modules.aiprovider.ChatPromptMessage
 import com.example.modules.aiprovider.StreamChunk
+import com.example.modules.codeeditor.CodeEditorEngine
 import com.example.modules.core.database.AIProviderDao
 import com.example.modules.core.database.MemoryAndTelemetryDao
 import com.example.modules.core.database.MemoryEntryEntity
@@ -15,7 +16,12 @@ import com.example.modules.core.database.WorkflowNodeEntity
 import com.example.modules.modelrouter.ChatMode
 import com.example.modules.modelrouter.ModelRouter
 import com.example.modules.modelrouter.RoutingRequest
+import com.example.modules.orchestrator.AgentOrchestrator
+import com.example.modules.terminal.LocalTerminalEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
@@ -24,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 enum class WorkflowNodeType(val label: String, val category: String) {
@@ -69,7 +76,7 @@ data class WorkflowValidationResult(
 
 data class NodeExecutionTrace(
     val nodeId: String,
-    val status: String, // WAITING, ACTIVE, COMPLETED, FAILED
+    val status: String, // WAITING, ACTIVE, COMPLETED, FAILED, AWAITING_APPROVAL
     val durationMs: Long = 0L,
     val inputSummary: String = "",
     val outputSummary: String = "",
@@ -83,7 +90,10 @@ class WorkflowEngine(
     private val telemetryDao: MemoryAndTelemetryDao,
     private val aiClient: AIProviderClient,
     private val modelRouter: ModelRouter,
-    private val httpClient: OkHttpClient
+    private val httpClient: OkHttpClient,
+    private val agentOrchestrator: AgentOrchestrator? = null,
+    private val terminalEngine: LocalTerminalEngine? = null,
+    private val projectsBaseDir: File? = null
 ) {
     fun observeWorkflows(): Flow<List<WorkflowEntity>> = workflowDao.observeWorkflows()
     fun observeNodes(workflowId: String): Flow<List<WorkflowNodeEntity>> = workflowDao.observeNodes(workflowId)
@@ -106,6 +116,73 @@ class WorkflowEngine(
         workflowDao.upsertWorkflow(workflow.copy(edgesJson = edgeArray.toString(), updatedAt = System.currentTimeMillis()))
         workflowDao.clearNodesForWorkflow(workflow.id)
         workflowDao.upsertNodes(nodes)
+    }
+
+    suspend fun duplicateWorkflow(source: WorkflowEntity): WorkflowEntity {
+        val newWfId = "wf_" + UUID.randomUUID().toString().take(8)
+        val oldNodes = workflowDao.getNodesOnce(source.id)
+        val oldEdges = parseEdges(source.edgesJson)
+        val idMap = oldNodes.associate { it.id to "${newWfId}_${UUID.randomUUID().toString().take(4)}" }
+        val newNodes = oldNodes.map { n ->
+            n.copy(id = idMap[n.id] ?: n.id, workflowId = newWfId)
+        }
+        val newEdges = oldEdges.map { e ->
+            e.copy(
+                id = UUID.randomUUID().toString().take(8),
+                fromNodeId = idMap[e.fromNodeId] ?: e.fromNodeId,
+                toNodeId = idMap[e.toNodeId] ?: e.toNodeId
+            )
+        }
+        val copy = source.copy(
+            id = newWfId,
+            name = "${source.name} (Copy)",
+            lastStatus = "IDLE",
+            updatedAt = System.currentTimeMillis()
+        )
+        saveWorkflowWithNodes(copy, newNodes, newEdges)
+        return copy
+    }
+
+    suspend fun importWorkflowJson(rawJson: String): WorkflowEntity {
+        val obj = JSONObject(rawJson)
+        val newWfId = "wf_" + UUID.randomUUID().toString().take(8)
+        val nodesArr = obj.optJSONArray("nodes") ?: JSONArray()
+        val edgesArr = obj.optJSONArray("edges") ?: JSONArray()
+
+        val idMap = mutableMapOf<String, String>()
+        val nodes = mutableListOf<WorkflowNodeEntity>()
+        for (i in 0 until nodesArr.length()) {
+            val n = nodesArr.getJSONObject(i)
+            val oldId = n.optString("id", "n_$i")
+            val newId = "${newWfId}_$i"
+            idMap[oldId] = newId
+            nodes.add(
+                WorkflowNodeEntity(
+                    id = newId,
+                    workflowId = newWfId,
+                    nodeType = n.optString("type", WorkflowNodeType.AI_MODEL.name),
+                    label = n.optString("label", "Node $i"),
+                    configJson = n.optString("config", "{}"),
+                    posX = n.optDouble("x", 100.0 + i * 180.0).toFloat(),
+                    posY = n.optDouble("y", 140.0).toFloat()
+                )
+            )
+        }
+        val edges = mutableListOf<WorkflowEdge>()
+        for (i in 0 until edgesArr.length()) {
+            val e = edgesArr.getJSONObject(i)
+            val from = idMap[e.optString("from")] ?: continue
+            val to = idMap[e.optString("to")] ?: continue
+            edges.add(WorkflowEdge(fromNodeId = from, toNodeId = to, conditionLabel = e.optString("label", "")))
+        }
+        val wf = WorkflowEntity(
+            id = newWfId,
+            name = obj.optString("name", "Imported Workflow"),
+            description = obj.optString("description", "Imported from JSON"),
+            version = obj.optInt("version", 1)
+        )
+        saveWorkflowWithNodes(wf, nodes, edges)
+        return wf
     }
 
     suspend fun deleteWorkflow(workflowId: String) {
@@ -166,10 +243,13 @@ class WorkflowEngine(
         workflow: WorkflowEntity,
         initialInput: String = "",
         stepByStep: Boolean = false,
+        approvalGranted: Boolean = false,
+        startFromNodeId: String? = null,
         onNodeUpdate: (Map<String, NodeExecutionTrace>) -> Unit = {}
     ): WorkflowExecutionEntity = withContext(Dispatchers.IO) {
-        val nodes = workflowDao.getNodesOnce(workflow.id)
-        val edges = parseEdges(workflow.edgesJson)
+        val freshWorkflow = workflowDao.getWorkflow(workflow.id) ?: workflow
+        val nodes = workflowDao.getNodesOnce(freshWorkflow.id)
+        val edges = parseEdges(freshWorkflow.edgesJson)
         val validation = validateWorkflow(nodes, edges)
         val execId = "wfexec_" + UUID.randomUUID().toString().take(8)
 
@@ -193,12 +273,14 @@ class WorkflowEngine(
         val vars = JSONObject(runCatching { workflow.variablesJson }.getOrElse { "{}" })
         if (initialInput.isNotBlank()) vars.put("input", initialInput)
 
-        val startNode = nodes.first { it.nodeType == WorkflowNodeType.START.name }
+        val startNode = startFromNodeId?.let { id -> nodes.firstOrNull { it.id == id } }
+            ?: nodes.first { it.nodeType == WorkflowNodeType.START.name }
         var current: WorkflowNodeEntity? = startNode
         var safetyIterations = 0
         var lastOutput = initialInput
+        var pendingRetries = 0
 
-        var execution = WorkflowExecutionEntity(
+        val execution = WorkflowExecutionEntity(
             id = execId,
             workflowId = workflow.id,
             status = "RUNNING",
@@ -214,11 +296,51 @@ class WorkflowEngine(
             traces[node.id] = NodeExecutionTrace(node.id, "ACTIVE", inputSummary = lastOutput.take(180))
             onNodeUpdate(traces.toMap())
 
-            if (stepByStep) delay(350)
+            if (stepByStep) delay(300)
 
             val config = runCatching { JSONObject(node.configJson) }.getOrElse { JSONObject() }
+
+            // Human Approval Gate node pause unless already approved
+            if (node.nodeType == WorkflowNodeType.APPROVAL.name && !approvalGranted) {
+                traces[node.id] = NodeExecutionTrace(
+                    nodeId = node.id,
+                    status = "AWAITING_APPROVAL",
+                    durationMs = System.currentTimeMillis() - startMs,
+                    inputSummary = lastOutput.take(160),
+                    outputSummary = "Paused at owner approval gate"
+                )
+                onNodeUpdate(traces.toMap())
+                telemetryDao.insertNotification(
+                    NotificationEntity(
+                        id = UUID.randomUUID().toString(),
+                        category = "APPROVAL",
+                        title = "Workflow Approval Needed: ${workflow.name}",
+                        message = "Node '${node.label}' requires owner confirmation.",
+                        relatedTaskId = execId,
+                        requiresAction = true
+                    )
+                )
+                val paused = execution.copy(
+                    status = "AWAITING_APPROVAL",
+                    currentNodeId = node.id,
+                    nodeStatesJson = serializeTraces(traces),
+                    contextDataJson = vars.toString()
+                )
+                workflowDao.upsertExecution(paused)
+                workflowDao.upsertWorkflow(workflow.copy(lastStatus = "AWAITING_APPROVAL"))
+                return@withContext paused
+            }
+
             try {
-                val stepOut = runSingleNode(node, config, lastOutput, vars)
+                if (node.nodeType == WorkflowNodeType.RETRY.name) {
+                    pendingRetries = config.optInt("maxRetries", 2).coerceIn(1, 3)
+                }
+
+                val stepOut = runWithOptionalRetry(pendingRetries) {
+                    runSingleNode(workflow, node, config, lastOutput, vars)
+                }
+                if (node.nodeType != WorkflowNodeType.RETRY.name) pendingRetries = 0
+
                 lastOutput = stepOut
                 vars.put("lastOutput", stepOut)
                 vars.put("node_${node.id}", stepOut)
@@ -235,15 +357,46 @@ class WorkflowEngine(
                 if (node.nodeType == WorkflowNodeType.END.name) break
 
                 val outEdges = edges.filter { it.fromNodeId == node.id }
-                val nextEdge = if (node.nodeType == WorkflowNodeType.CONDITIONAL.name && outEdges.size > 1) {
+                if (node.nodeType == WorkflowNodeType.CONDITIONAL.name && outEdges.size > 1) {
                     val condMatched = stepOut == "true"
-                    outEdges.firstOrNull {
+                    val nextEdge = outEdges.firstOrNull {
                         it.conditionLabel.equals(if (condMatched) "true" else "false", ignoreCase = true)
                     } ?: outEdges.first()
+                    current = nodes.firstOrNull { it.id == nextEdge.toNodeId }
+                } else if (outEdges.size > 1) {
+                    // Limited parallel fan-out execution (max 2 concurrent branches)
+                    val branchNodes = outEdges.mapNotNull { e -> nodes.firstOrNull { it.id == e.toNodeId } }
+                    val parallelOutputs = coroutineScope {
+                        branchNodes.chunked(2).flatMap { pair ->
+                            pair.map { bNode ->
+                                async {
+                                    val bStart = System.currentTimeMillis()
+                                    val bCfg = runCatching { JSONObject(bNode.configJson) }.getOrElse { JSONObject() }
+                                    traces[bNode.id] = NodeExecutionTrace(bNode.id, "ACTIVE", inputSummary = lastOutput.take(120))
+                                    onNodeUpdate(traces.toMap())
+                                    val bOut = runSingleNode(workflow, bNode, bCfg, lastOutput, vars)
+                                    traces[bNode.id] = NodeExecutionTrace(
+                                        nodeId = bNode.id,
+                                        status = "COMPLETED",
+                                        durationMs = System.currentTimeMillis() - bStart,
+                                        outputSummary = bOut.take(200)
+                                    )
+                                    onNodeUpdate(traces.toMap())
+                                    bNode to bOut
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                    lastOutput = parallelOutputs.joinToString("\n\n") { (bn, out) -> "[${bn.label}]: $out" }
+                    vars.put("lastOutput", lastOutput)
+                    val joinEdge = branchNodes.firstOrNull()?.let { firstBranch ->
+                        edges.firstOrNull { it.fromNodeId == firstBranch.id }
+                    }
+                    current = joinEdge?.let { edge -> nodes.firstOrNull { it.id == edge.toNodeId } }
                 } else {
-                    outEdges.firstOrNull()
+                    val nextEdge = outEdges.firstOrNull()
+                    current = nextEdge?.let { edge -> nodes.firstOrNull { it.id == edge.toNodeId } }
                 }
-                current = nextEdge?.let { edge -> nodes.firstOrNull { it.id == edge.toNodeId } }
             } catch (t: Throwable) {
                 val duration = System.currentTimeMillis() - startMs
                 traces[node.id] = NodeExecutionTrace(node.id, "FAILED", duration, error = t.message)
@@ -280,17 +433,36 @@ class WorkflowEngine(
         completed
     }
 
+    private suspend fun runWithOptionalRetry(retries: Int, block: suspend () -> String): String {
+        var attempt = 0
+        var lastErr: Throwable? = null
+        while (attempt <= retries) {
+            try {
+                return block()
+            } catch (t: Throwable) {
+                lastErr = t
+                attempt++
+                if (attempt <= retries) delay(250L * attempt)
+            }
+        }
+        throw lastErr ?: IllegalStateException("Retry node failed")
+    }
+
     private suspend fun runSingleNode(
+        workflow: WorkflowEntity,
         node: WorkflowNodeEntity,
         config: JSONObject,
         input: String,
         vars: JSONObject
     ): String {
+        val projectRoot = workflow.projectId?.let { pid -> projectsBaseDir?.let { File(it, pid) } }
         return when (node.nodeType) {
             WorkflowNodeType.START.name -> config.optString("initialPayload", input.ifBlank { "Workflow started" })
             WorkflowNodeType.END.name -> input
+            WorkflowNodeType.APPROVAL.name -> "Owner approved: $input"
+            WorkflowNodeType.RETRY.name -> input
             WorkflowNodeType.DELAY.name -> {
-                val ms = config.optLong("delayMs", 500L).coerceIn(50L, 10_000L)
+                val ms = config.optLong("delayMs", 300L).coerceIn(50L, 10_000L)
                 delay(ms)
                 input
             }
@@ -314,6 +486,53 @@ class WorkflowEngine(
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                     resp.body?.string()?.take(8000).orEmpty()
                 }
+            }
+            WorkflowNodeType.FILE_INPUT.name -> {
+                val rel = config.optString("path")
+                if (projectRoot != null && rel.isNotBlank()) {
+                    val f = File(projectRoot, rel.trimStart('/'))
+                    if (f.canonicalPath.startsWith(projectRoot.canonicalPath) && f.exists()) f.readText().take(8000) else ""
+                } else input
+            }
+            WorkflowNodeType.FILE_OUTPUT.name -> {
+                val rel = config.optString("path", "workflow_output.txt")
+                if (projectRoot != null && rel.isNotBlank()) {
+                    val f = File(projectRoot, rel.trimStart('/'))
+                    if (f.canonicalPath.startsWith(projectRoot.canonicalPath)) {
+                        f.parentFile?.mkdirs()
+                        f.writeText(input)
+                        "Wrote ${f.name} (${input.length} chars)"
+                    } else input
+                } else input
+            }
+            WorkflowNodeType.SHELL_COMMAND.name, WorkflowNodeType.PYTHON.name -> {
+                val cmd = config.optString("command", "ls")
+                val engine = terminalEngine
+                if (engine != null && projectRoot != null) {
+                    val scan = engine.inspectCommandSafety(cmd)
+                    if (scan.requiresExplicitApproval) throw IllegalStateException("Blocked destructive command: $cmd")
+                    val res = engine.executeLocalCommand(cmd, projectRoot)
+                    res.output.ifBlank { "exit=${res.exitCode}" }
+                } else {
+                    CodeEditorEngine.runStaticDiagnostics(input, "Python").joinToString("\n") { "L${it.line}: ${it.message}" }
+                        .ifBlank { "[Shell/Python node] $cmd" }
+                }
+            }
+            WorkflowNodeType.SUBAGENT.name -> {
+                val targetAgent = config.optString("agentId", "agent_developer")
+                val orch = agentOrchestrator
+                if (orch != null) {
+                    val res = orch.delegateTask(
+                        fromAgentId = "agent_workflow",
+                        toAgentId = targetAgent,
+                        parentTaskId = null,
+                        title = node.label,
+                        input = config.optString("prompt", input),
+                        projectId = workflow.projectId,
+                        awaitCompletion = true
+                    )
+                    res.output.ifBlank { res.error ?: "Subagent finished: ${res.status}" }
+                } else input
             }
             WorkflowNodeType.MEMORY.name -> {
                 val title = config.optString("title", "Workflow Note")
@@ -345,26 +564,32 @@ class WorkflowEngine(
                 val providers = providerDao.getProvidersOnce()
                 val models = providerDao.getModelsOnce()
                 val settings = settingsDao.getSettingsOnce()
-                val decision = modelRouter.selectModel(RoutingRequest(ChatMode.DEVELOPER, 2048), providers, models, settings)
-                if (decision.provider != null && decision.model != null) {
-                    val sb = StringBuilder()
-                    var err: String? = null
-                    aiClient.streamCompletion(
-                        decision.provider,
-                        decision.model,
-                        listOf(
-                            ChatPromptMessage("system", "Execute workflow node '${node.label}' concisely."),
-                            ChatPromptMessage("user", "$promptText\n\nInput:\n$input")
-                        )
-                    ).collect { chunk ->
-                        when (chunk) {
-                            is StreamChunk.Delta -> sb.append(chunk.text)
-                            is StreamChunk.Error -> err = chunk.message
-                            is StreamChunk.Completed -> Unit
+                val chain = modelRouter.selectModelChain(RoutingRequest(ChatMode.DEVELOPER, 2048), providers, models, settings)
+                if (chain.isNotEmpty()) {
+                    var lastErr = "No provider succeeded"
+                    for (decision in chain) {
+                        val prov = decision.provider ?: continue
+                        val mod = decision.model ?: continue
+                        val sb = StringBuilder()
+                        var err: String? = null
+                        aiClient.streamCompletion(
+                            prov,
+                            mod,
+                            listOf(
+                                ChatPromptMessage("system", "Execute workflow node '${node.label}' concisely."),
+                                ChatPromptMessage("user", "$promptText\n\nInput:\n$input")
+                            )
+                        ).collect { chunk ->
+                            when (chunk) {
+                                is StreamChunk.Delta -> sb.append(chunk.text)
+                                is StreamChunk.Error -> err = chunk.message
+                                is StreamChunk.Completed -> Unit
+                            }
                         }
+                        if (sb.isNotEmpty()) return sb.toString()
+                        lastErr = err ?: "Empty response"
                     }
-                    if (err != null && sb.isEmpty()) throw IllegalStateException(err)
-                    sb.toString()
+                    throw IllegalStateException(lastErr)
                 } else {
                     "[Local Passthrough — ${node.label}] $promptText -> ${input.take(200)}"
                 }

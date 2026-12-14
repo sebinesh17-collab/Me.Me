@@ -9,6 +9,7 @@ import com.example.modules.background.TaskRecoveryWorker
 import com.example.modules.chat.AutonomousChatAgentLoop
 import com.example.modules.chat.ChatRepository
 import com.example.modules.chat.ChatToolExecutor
+import com.example.modules.cloud.CloudWorkspaceManager
 import com.example.modules.core.database.DevOSDatabase
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.git.GitHubApiClient
@@ -30,8 +31,8 @@ import com.example.modules.workflow.WorkflowEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -51,12 +52,23 @@ class AppContainer(val context: Context) {
     val analyticsRepository = AnalyticsRepository(database.aiProviderDao())
     val chatRepository = ChatRepository(database.chatDao(), database.aiProviderDao(), aiProviderClient)
 
-    val resourcePolicyEngine = ResourcePolicyEngine(context, database.settingsDao(), database.memoryAndTelemetryDao())
+    val resourcePolicyEngine = ResourcePolicyEngine(
+        context = context,
+        settingsDao = database.settingsDao(),
+        telemetryDao = database.memoryAndTelemetryDao(),
+        cloudDao = database.cloudDao()
+    )
     val storageGuardian = StorageGuardian(context, database.memoryAndTelemetryDao())
 
     val gitEngine = LocalGitWorkspaceEngine()
     val githubApiClient = GitHubApiClient(okHttpClient)
-    val projectManager = ProjectWorkspaceManager(context, database.projectDao(), gitEngine)
+    val projectManager = ProjectWorkspaceManager(
+        context = context,
+        projectDao = database.projectDao(),
+        gitEngine = gitEngine,
+        telemetryDao = database.memoryAndTelemetryDao()
+    )
+    val cloudWorkspaceManager = CloudWorkspaceManager(database.cloudDao(), okHttpClient, cryptoManager)
 
     val agentOrchestrator = AgentOrchestrator(
         agentDao = database.agentDao(),
@@ -73,6 +85,9 @@ class AppContainer(val context: Context) {
     val pluginManager = PluginManager(database.extensionDao(), okHttpClient)
     val mcpClientManager = McpClientManager(database.extensionDao(), okHttpClient, cryptoManager)
 
+    val terminalEngine = LocalTerminalEngine(gitEngine, resourcePolicyEngine)
+    val termuxBridge = TermuxBridge(context)
+
     val workflowEngine = WorkflowEngine(
         workflowDao = database.workflowDao(),
         providerDao = database.aiProviderDao(),
@@ -80,11 +95,11 @@ class AppContainer(val context: Context) {
         telemetryDao = database.memoryAndTelemetryDao(),
         aiClient = aiProviderClient,
         modelRouter = modelRouter,
-        httpClient = okHttpClient
+        httpClient = okHttpClient,
+        agentOrchestrator = agentOrchestrator,
+        terminalEngine = terminalEngine,
+        projectsBaseDir = projectManager.projectsRootDir
     )
-
-    val terminalEngine = LocalTerminalEngine(gitEngine, resourcePolicyEngine)
-    val termuxBridge = TermuxBridge(context)
 
     val memoryRepository = MemoryAndKnowledgeRepository(database.memoryAndTelemetryDao())
     val backupManager = BackupManager(
@@ -111,7 +126,8 @@ class AppContainer(val context: Context) {
         memoryRepo = memoryRepository,
         extensionDao = database.extensionDao(),
         settingsDao = database.settingsDao(),
-        telemetryDao = database.memoryAndTelemetryDao()
+        telemetryDao = database.memoryAndTelemetryDao(),
+        cloudManager = cloudWorkspaceManager
     )
 
     val autonomousChatAgentLoop = AutonomousChatAgentLoop(
@@ -121,7 +137,10 @@ class AppContainer(val context: Context) {
         telemetryDao = database.memoryAndTelemetryDao(),
         resourcePolicyEngine = resourcePolicyEngine,
         agentOrchestrator = agentOrchestrator,
-        toolExecutor = chatToolExecutor
+        toolExecutor = chatToolExecutor,
+        modelRouter = modelRouter,
+        settingsDao = database.settingsDao(),
+        projectManager = projectManager
     )
 
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -131,8 +150,10 @@ class AppContainer(val context: Context) {
             if (database.settingsDao().getSettingsOnce() == null) {
                 database.settingsDao().upsert(UserSettingsEntity())
             }
-            if (database.agentDao().getAgentsOnce().isEmpty()) {
-                database.agentDao().upsertAgents(BuiltInAgents.all())
+            val existingIds = database.agentDao().getAgentsOnce().map { it.id }.toSet()
+            val missingBuiltIns = BuiltInAgents.all().filter { it.id !in existingIds }
+            if (missingBuiltIns.isNotEmpty()) {
+                database.agentDao().upsertAgents(missingBuiltIns)
             }
             // Refresh device telemetry once at startup
             resourcePolicyEngine.refreshTelemetry()

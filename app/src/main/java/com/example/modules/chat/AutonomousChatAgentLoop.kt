@@ -4,13 +4,16 @@ import android.content.Context
 import com.example.modules.aiprovider.AIProviderClient
 import com.example.modules.aiprovider.ChatPromptMessage
 import com.example.modules.aiprovider.StreamChunk
+import com.example.modules.cloud.CloudWorkspaceManager
 import com.example.modules.codeeditor.CodeEditorEngine
 import com.example.modules.core.database.AIModelEntity
 import com.example.modules.core.database.AIProviderDao
 import com.example.modules.core.database.AIProviderEntity
+import com.example.modules.core.database.APIUsageEntity
 import com.example.modules.core.database.AgentDao
 import com.example.modules.core.database.AgentEntity
 import com.example.modules.core.database.AgentTaskEntity
+import com.example.modules.core.database.AgentTeamEntity
 import com.example.modules.core.database.ChatDao
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.ExecutionLogEntity
@@ -26,6 +29,9 @@ import com.example.modules.core.database.WorkflowEntity
 import com.example.modules.core.database.WorkflowNodeEntity
 import com.example.modules.git.LocalGitWorkspaceEngine
 import com.example.modules.memory.MemoryAndKnowledgeRepository
+import com.example.modules.modelrouter.ChatMode
+import com.example.modules.modelrouter.ModelRouter
+import com.example.modules.modelrouter.RoutingRequest
 import com.example.modules.orchestrator.AgentOrchestrator
 import com.example.modules.project.ProjectWorkspaceManager
 import com.example.modules.resource.ResourcePolicyEngine
@@ -38,6 +44,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -48,9 +55,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -79,6 +83,13 @@ data class ParsedToolCall(
     val args: JsonObject
 )
 
+data class PendingToolApproval(
+    val id: String = UUID.randomUUID().toString(),
+    val toolName: String,
+    val argsSummary: String,
+    val reason: String
+)
+
 data class ToolExecutionOutcome(
     val toolName: String,
     val success: Boolean,
@@ -98,10 +109,12 @@ data class AgentLoopLiveProgress(
     val currentIteration: Int = 0,
     val maxIterations: Int = 12,
     val statusLabel: String = "",
+    val stageLabel: String = "UNDERSTAND",
     val recentTraces: List<AgentToolTrace> = emptyList(),
     val touchedFilesCount: Int = 0,
     val createdAgentsCount: Int = 0,
-    val createdWorkflowsCount: Int = 0
+    val createdWorkflowsCount: Int = 0,
+    val tokensUsed: Int = 0
 )
 
 object ToolCallParser {
@@ -132,7 +145,6 @@ object ToolCallParser {
             cleanTextBuilder.append(rawResponse.substring(lastIndex))
         }
 
-        // Fallback: bare JSON object with "tool" field when model omitted code fences
         if (calls.isEmpty()) {
             val trimmed = rawResponse.trim()
             if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -179,6 +191,9 @@ object ToolCallParser {
         return ParsedToolCall(tool = toolName, args = argsObj)
     }
 
+    private val JsonElement.jsonPrimitive: JsonPrimitive?
+        get() = this as? JsonPrimitive
+
     private val JsonPrimitive.contentOrNull: String?
         get() = if (isString) content else content.takeIf { it != "null" }
 }
@@ -198,11 +213,16 @@ class ChatToolExecutor(
     private val memoryRepo: MemoryAndKnowledgeRepository,
     private val extensionDao: ExtensionDao,
     private val settingsDao: SettingsDao,
-    private val telemetryDao: MemoryAndTelemetryDao
+    private val telemetryDao: MemoryAndTelemetryDao,
+    private val cloudManager: CloudWorkspaceManager? = null
 ) {
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
 
-    suspend fun execute(call: ParsedToolCall, relatedTaskId: String? = null): ToolExecutionOutcome {
+    suspend fun execute(
+        call: ParsedToolCall,
+        relatedTaskId: String? = null,
+        requestApproval: (suspend (PendingToolApproval) -> Boolean)? = null
+    ): ToolExecutionOutcome {
         val start = System.currentTimeMillis()
         val args = call.args
         val argsPreview = args.entries.joinToString(", ") { (k, v) ->
@@ -210,11 +230,34 @@ class ChatToolExecutor(
             "$k=${str.take(40)}"
         }.take(140)
 
+        // Risky Operation Approval Gate
+        val riskyReason = detectRiskyReason(call)
+        if (riskyReason != null && requestApproval != null) {
+            val approved = requestApproval(
+                PendingToolApproval(
+                    toolName = call.tool,
+                    argsSummary = argsPreview,
+                    reason = riskyReason
+                )
+            )
+            if (!approved) {
+                return ToolExecutionOutcome(
+                    toolName = call.tool,
+                    success = false,
+                    output = "Operation '${call.tool}' denied by owner approval gate ($riskyReason).",
+                    argsSummary = argsPreview
+                )
+            }
+        }
+
         val outcome = try {
             when (call.tool.lowercase()) {
                 "create_project" -> execCreateProject(args, argsPreview)
                 "list_projects" -> execListProjects(argsPreview)
                 "select_project" -> execSelectProject(args, argsPreview)
+                "create_folder" -> execCreateFolder(args, argsPreview)
+                "create_backup" -> execCreateBackup(args, argsPreview)
+                "index_project_memory" -> execIndexProjectMemory(argsPreview)
                 "list_files" -> execListFiles(args, argsPreview)
                 "read_file" -> execReadFile(args, argsPreview)
                 "write_file" -> execWriteFile(args, argsPreview)
@@ -226,20 +269,30 @@ class ChatToolExecutor(
                 "list_agents" -> execListAgents(argsPreview)
                 "create_task" -> execCreateTask(args, argsPreview)
                 "run_agent_task" -> execRunAgentTask(args, argsPreview)
+                "delegate_subagent" -> execDelegateSubagent(args, argsPreview)
+                "create_team" -> execCreateTeam(args, argsPreview)
+                "run_team" -> execRunTeam(args, argsPreview)
+                "pause_task" -> execPauseTask(args, argsPreview)
+                "resume_tasks" -> execResumeTasks(argsPreview)
+                "retry_task" -> execRetryTask(args, argsPreview)
                 "create_workflow" -> execCreateWorkflow(args, argsPreview)
                 "run_workflow" -> execRunWorkflow(args, argsPreview)
                 "git_status" -> execGitStatus(argsPreview)
                 "git_diff" -> execGitDiff(argsPreview)
                 "git_branch" -> execGitBranch(args, argsPreview)
                 "git_commit" -> execGitCommit(args, argsPreview)
-                "run_terminal" -> execRunTerminal(args, argsPreview)
+                "run_terminal" -> execRunTerminal(args, argsPreview, requestApproval != null)
                 "build_and_verify_app" -> execBuildAndVerifyApp(args, argsPreview)
+                "cloud_sync_project" -> execCloudSyncProject(argsPreview)
+                "cloud_exec" -> execCloudExec(args, argsPreview)
+                "cloud_build" -> execCloudBuild(args, argsPreview)
+                "cloud_logs" -> execCloudLogs(argsPreview)
                 "query_memory" -> execQueryMemory(args, argsPreview)
                 "save_memory" -> execSaveMemory(args, argsPreview)
                 else -> ToolExecutionOutcome(
                     toolName = call.tool,
                     success = false,
-                    output = "Unknown tool '${call.tool}'. Available: create_project, list_projects, select_project, list_files, read_file, write_file, patch_file, delete_file, search_code, run_diagnostics, create_agent, list_agents, create_task, run_agent_task, create_workflow, run_workflow, git_status, git_diff, git_branch, git_commit, run_terminal, build_and_verify_app, query_memory, save_memory.",
+                    output = "Unknown tool '${call.tool}'.",
                     argsSummary = argsPreview
                 )
             }
@@ -267,6 +320,24 @@ class ChatToolExecutor(
             )
         }
         return outcome.copy(durationMs = elapsed)
+    }
+
+    private fun detectRiskyReason(call: ParsedToolCall): String? {
+        return when (call.tool.lowercase()) {
+            "delete_file" -> "Deleting workspace files (auto-backup will be created)"
+            "run_terminal" -> {
+                val cmd = strArg(call.args, "command").orEmpty()
+                val scan = terminalEngine.inspectCommandSafety(cmd)
+                if (scan.requiresExplicitApproval) scan.findings.joinToString { it.detail } else null
+            }
+            "cloud_exec" -> {
+                val cmd = strArg(call.args, "command").orEmpty()
+                if (cmd.contains("rm -rf", true) || cmd.contains("drop ", true) || cmd.contains("push --force", true)) {
+                    "Destructive remote command detected: $cmd"
+                } else null
+            }
+            else -> null
+        }
     }
 
     private suspend fun getOrCreateActiveProject(defaultName: String = "DevOS Agent App"): ProjectEntity {
@@ -328,6 +399,33 @@ class ChatToolExecutor(
         activeProjectIdFlow.value = proj.id
         projectManager.reindexProjectFiles(proj)
         return ToolExecutionOutcome("select_project", true, "Selected active project: ${proj.name} (${proj.id})", preview, projectId = proj.id)
+    }
+
+    private suspend fun execCreateFolder(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val path = strArg(args, "path") ?: return ToolExecutionOutcome("create_folder", false, "Missing 'path'.", preview)
+        val proj = getOrCreateActiveProject()
+        projectManager.createFolder(proj, path)
+        return ToolExecutionOutcome("create_folder", true, "Created folder '$path' in ${proj.name}.", path, projectId = proj.id)
+    }
+
+    private suspend fun execCreateBackup(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val label = strArg(args, "label") ?: "agent_checkpoint"
+        val proj = getOrCreateActiveProject()
+        val bkp = projectManager.createProjectBackupSnapshot(proj, label)
+            ?: return ToolExecutionOutcome("create_backup", false, "Workspace has no files to back up.", preview, projectId = proj.id)
+        return ToolExecutionOutcome("create_backup", true, "Created backup '${bkp.name}' (${bkp.sizeBytes} bytes).", label, projectId = proj.id)
+    }
+
+    private suspend fun execIndexProjectMemory(preview: String): ToolExecutionOutcome {
+        val proj = getOrCreateActiveProject()
+        val profile = projectManager.analyzeAndIndexProjectMemory(proj)
+        return ToolExecutionOutcome(
+            toolName = "index_project_memory",
+            success = true,
+            output = "Indexed '${proj.name}': languages=${profile.languagesJson}, frameworks=${profile.frameworksJson}, deps=${profile.dependenciesJson}, build=${profile.lastBuildStatus} (${profile.completionPct}%).",
+            argsSummary = proj.name,
+            projectId = proj.id
+        )
     }
 
     private suspend fun execListFiles(args: JsonObject, preview: String): ToolExecutionOutcome {
@@ -426,13 +524,12 @@ class ChatToolExecutor(
     private suspend fun execDeleteFile(args: JsonObject, preview: String): ToolExecutionOutcome {
         val path = strArg(args, "path") ?: return ToolExecutionOutcome("delete_file", false, "Missing 'path'.", preview)
         val proj = getOrCreateActiveProject()
-        val target = projectManager.resolveConfined(File(proj.rootPath), path)
-        if (!target.exists()) {
-            return ToolExecutionOutcome("delete_file", false, "File '$path' does not exist.", preview, projectId = proj.id, filePath = path)
+        val deleted = projectManager.deleteFileSafely(proj, path)
+        return if (deleted) {
+            ToolExecutionOutcome("delete_file", true, "Safely backed up and deleted $path from ${proj.name}", preview, projectId = proj.id, filePath = path)
+        } else {
+            ToolExecutionOutcome("delete_file", false, "File '$path' does not exist.", preview, projectId = proj.id, filePath = path)
         }
-        target.deleteRecursively()
-        projectManager.reindexProjectFiles(proj)
-        return ToolExecutionOutcome("delete_file", true, "Deleted $path from ${proj.name}", preview, projectId = proj.id, filePath = path)
     }
 
     private suspend fun execSearchCode(args: JsonObject, preview: String): ToolExecutionOutcome {
@@ -505,7 +602,7 @@ class ChatToolExecutor(
             approvalPolicy = policy,
             allowedToolsJson = "[\"read_file\",\"write_file\",\"list_files\",\"run_diagnostics\",\"git_status\"]"
         )
-        agentOrchestrator.saveAgent(agent)
+        agentOrchestrator.registerAgent(agent)
         return ToolExecutionOutcome(
             toolName = "create_agent",
             success = true,
@@ -529,7 +626,7 @@ class ChatToolExecutor(
         val agent = resolveAgent(agentQuery)
         val stepsList = (args["steps"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
             ?: listOf("1. Analyze requirements", "2. Implement changes", "3. Verify output")
-        val status = strArg(args, "status") ?: "COMPLETED"
+        val status = strArg(args, "status") ?: "QUEUED"
 
         val task = AgentTaskEntity(
             id = "task_" + UUID.randomUUID().toString().take(8),
@@ -542,7 +639,7 @@ class ChatToolExecutor(
             totalSteps = stepsList.size.coerceAtLeast(1),
             status = status,
             checkpointSummary = if (status == "COMPLETED") "Recorded by AI Chat Agent" else "Queued",
-            output = strArg(args, "output") ?: instructions
+            output = strArg(args, "output") ?: if (status == "COMPLETED") instructions else ""
         )
         agentDao.upsertTask(task)
         return ToolExecutionOutcome(
@@ -564,59 +661,124 @@ class ChatToolExecutor(
         val agent = resolveAgent(agentQuery)
         val awaitCompletion = boolArg(args, "awaitCompletion") ?: true
 
-        val dispatched = agentOrchestrator.enqueueAndRunTask(
-            agent = agent,
+        val res = agentOrchestrator.executeAgent(
+            agentId = agent.id,
             title = title,
             input = instructions,
-            projectId = activeProjectIdFlow.value
+            projectId = activeProjectIdFlow.value,
+            awaitCompletion = awaitCompletion
         )
-
-        if (!awaitCompletion) {
-            return ToolExecutionOutcome(
-                toolName = "run_agent_task",
-                success = true,
-                output = "Dispatched task '${dispatched.title}' (id=${dispatched.id}) to agent '${agent.name}'.",
-                argsSummary = "${agent.name}: $title",
-                projectId = dispatched.projectId,
-                agentId = agent.id,
-                taskId = dispatched.id
-            )
-        }
-
-        // Wait bounded time (up to 45s) for sequential low-RAM sub-agent completion
-        var latest = agentDao.getTask(dispatched.id)
-        var waitedMs = 0L
-        while (latest != null && latest.status in listOf("QUEUED", "RUNNING") && waitedMs < 45_000L && currentCoroutineContext().isActive) {
-            delay(250)
-            waitedMs += 250
-            latest = agentDao.getTask(dispatched.id)
-        }
-
-        val finalStatus = latest?.status ?: "UNKNOWN"
-        val finalOut = latest?.output?.take(2500).orEmpty().ifBlank { latest?.error ?: latest?.checkpointSummary ?: "" }
         return ToolExecutionOutcome(
             toolName = "run_agent_task",
-            success = finalStatus == "COMPLETED" || finalStatus == "AWAITING_APPROVAL",
-            output = "Agent '${agent.name}' task '${dispatched.title}' -> status=$finalStatus:\n$finalOut",
+            success = res.status in listOf("COMPLETED", "QUEUED", "AWAITING_APPROVAL"),
+            output = "Agent '${agent.name}' task '${title}' -> status=${res.status}:\n${res.output.ifBlank { res.error ?: "" }.take(2500)}",
             argsSummary = "${agent.name}: $title",
-            projectId = dispatched.projectId,
+            projectId = activeProjectIdFlow.value,
             agentId = agent.id,
-            taskId = dispatched.id
+            taskId = res.taskId
         )
+    }
+
+    private suspend fun execDelegateSubagent(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val fromId = strArg(args, "fromAgentId") ?: "agent_main_manager"
+        val toQuery = strArg(args, "toAgentIdOrName") ?: strArg(args, "agentIdOrName") ?: strArg(args, "agent")
+            ?: return ToolExecutionOutcome("delegate_subagent", false, "Missing 'toAgentIdOrName'.", preview)
+        val target = resolveAgent(toQuery)
+        val title = strArg(args, "title") ?: "Delegated: ${target.name}"
+        val instructions = strArg(args, "instructions") ?: strArg(args, "input")
+            ?: return ToolExecutionOutcome("delegate_subagent", false, "Missing 'instructions'.", preview)
+        val res = agentOrchestrator.delegateTask(
+            fromAgentId = fromId,
+            toAgentId = target.id,
+            parentTaskId = null,
+            title = title,
+            input = instructions,
+            projectId = activeProjectIdFlow.value,
+            awaitCompletion = true
+        )
+        return ToolExecutionOutcome(
+            toolName = "delegate_subagent",
+            success = res.status == "COMPLETED" || res.status == "AWAITING_APPROVAL",
+            output = "Delegated to '${target.name}' (${target.role}) -> status=${res.status}:\n${res.output.ifBlank { res.error ?: "" }.take(2500)}",
+            argsSummary = "${target.name}: $title",
+            projectId = activeProjectIdFlow.value,
+            agentId = target.id,
+            taskId = res.taskId
+        )
+    }
+
+    private suspend fun execCreateTeam(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val name = strArg(args, "name") ?: return ToolExecutionOutcome("create_team", false, "Missing 'name'.", preview)
+        val desc = strArg(args, "description") ?: "Multi-agent execution team"
+        val mode = strArg(args, "executionMode") ?: "SEQUENTIAL"
+        val ids = (args["agentIds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
+            ?: listOf("agent_architect", "agent_developer", "agent_tester", "agent_reviewer")
+        val team = AgentTeamEntity(
+            id = "team_" + UUID.randomUUID().toString().take(8),
+            name = name,
+            description = desc,
+            agentIdsOrderedJson = org.json.JSONArray(ids).toString(),
+            executionMode = mode,
+            sharedProjectId = activeProjectIdFlow.value
+        )
+        agentOrchestrator.saveTeam(team)
+        return ToolExecutionOutcome(
+            toolName = "create_team",
+            success = true,
+            output = "Created team '${team.name}' (id=${team.id}, mode=$mode, agents=${ids.size}).",
+            argsSummary = team.name,
+            projectId = team.sharedProjectId
+        )
+    }
+
+    private suspend fun execRunTeam(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val query = strArg(args, "teamIdOrName") ?: strArg(args, "teamId") ?: strArg(args, "name")
+            ?: return ToolExecutionOutcome("run_team", false, "Missing 'teamIdOrName'.", preview)
+        val goal = strArg(args, "goal") ?: return ToolExecutionOutcome("run_team", false, "Missing 'goal'.", preview)
+        val teamList = agentOrchestrator.observeTeams().firstOrNull() ?: emptyList()
+        val team = teamList.firstOrNull { it.id.equals(query, true) || it.name.equals(query, true) }
+            ?: return ToolExecutionOutcome("run_team", false, "Team '$query' not found.", preview)
+        agentOrchestrator.runTeamSequentially(team, goal)
+        return ToolExecutionOutcome("run_team", true, "Executed team '${team.name}' pipeline for goal: $goal", team.name, projectId = team.sharedProjectId)
+    }
+
+    private suspend fun execPauseTask(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val taskId = strArg(args, "taskId")
+        if (taskId.isNullOrBlank()) {
+            agentOrchestrator.pauseAll()
+            return ToolExecutionOutcome("pause_task", true, "Paused all running tasks.", "all")
+        }
+        agentOrchestrator.pauseTask(taskId)
+        return ToolExecutionOutcome("pause_task", true, "Paused task $taskId.", taskId, taskId = taskId)
+    }
+
+    private suspend fun execResumeTasks(preview: String): ToolExecutionOutcome {
+        val count = agentOrchestrator.resumeSafeTasks()
+        return ToolExecutionOutcome("resume_tasks", true, "Resumed $count safe paused/queued task(s).", preview)
+    }
+
+    private suspend fun execRetryTask(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val taskId = strArg(args, "taskId") ?: return ToolExecutionOutcome("retry_task", false, "Missing 'taskId'.", preview)
+        val res = agentOrchestrator.retryFailedTask(taskId)
+            ?: return ToolExecutionOutcome("retry_task", false, "Task '$taskId' not found.", taskId)
+        return ToolExecutionOutcome("retry_task", res.status == "COMPLETED", "Retried task $taskId -> status=${res.status}\n${res.output.take(1200)}", taskId, taskId = taskId)
     }
 
     private suspend fun resolveAgent(query: String?): AgentEntity {
         val all = agentDao.getAgentsOnce()
         if (!query.isNullOrBlank()) {
-            all.firstOrNull { it.id.equals(query, true) || it.name.equals(query, true) }?.let { return it }
+            all.firstOrNull { it.id.equals(query, true) || it.name.equals(query, true) || it.role.equals(query, true) }
+                ?.let { return it }
+            all.firstOrNull { it.name.contains(query, true) || it.role.contains(query, true) }
+                ?.let { return it }
         }
         return all.firstOrNull { it.id == "agent_developer" }
             ?: all.firstOrNull { it.id == "agent_main_manager" }
             ?: all.firstOrNull()
             ?: AgentEntity(
                 id = "agent_chat_default",
-                name = "Chat Coder",
-                role = "Implementation",
+                name = "Coding Agent",
+                role = "Coding",
                 description = "Autonomous coding agent",
                 instructions = "Implement clean code and verify diagnostics.",
                 approvalPolicy = "AUTO_SAFE"
@@ -722,7 +884,7 @@ class ChatToolExecutor(
         val exec = workflowEngine.executeWorkflow(resolved, initialInput = initialInput)
         return ToolExecutionOutcome(
             toolName = "run_workflow",
-            success = exec.status == "COMPLETED",
+            success = exec.status == "COMPLETED" || exec.status == "AWAITING_APPROVAL",
             output = "Workflow '${resolved.name}' executed -> status=${exec.status}. Context: ${exec.contextDataJson.take(1200)}",
             argsSummary = resolved.name,
             projectId = resolved.projectId,
@@ -769,10 +931,10 @@ class ChatToolExecutor(
         )
     }
 
-    private suspend fun execRunTerminal(args: JsonObject, preview: String): ToolExecutionOutcome {
+    private suspend fun execRunTerminal(args: JsonObject, preview: String, approvalAlreadyChecked: Boolean): ToolExecutionOutcome {
         val cmd = strArg(args, "command") ?: return ToolExecutionOutcome("run_terminal", false, "Missing 'command'.", preview)
         val scan = terminalEngine.inspectCommandSafety(cmd)
-        if (scan.requiresExplicitApproval) {
+        if (scan.requiresExplicitApproval && !approvalAlreadyChecked) {
             return ToolExecutionOutcome(
                 toolName = "run_terminal",
                 success = false,
@@ -826,7 +988,6 @@ class ChatToolExecutor(
         val hasGradle = sourceFiles.any { it.name == "build.gradle.kts" || it.name == "build.gradle" }
         val hasWrapper = sourceFiles.any { it.name == "gradlew" }
 
-        // Package portable source & build manifest ZIP bundle
         val buildsDir = File(root, "builds").apply { mkdirs() }
         val slug = proj.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { proj.id }
         val bundleFile = File(buildsDir, "${slug}_build_bundle.zip")
@@ -856,8 +1017,8 @@ class ChatToolExecutor(
             zos.closeEntry()
         }
         projectManager.reindexProjectFiles(proj)
+        projectManager.analyzeAndIndexProjectMemory(proj)
 
-        // Optional on-device Termux Gradle APK dispatch
         val settings = settingsDao.getSettingsOnce()
         val termuxStatus = if (runTermuxGradle && hasGradle) {
             val authorized = settings?.termuxAuthorized == true
@@ -867,7 +1028,7 @@ class ChatToolExecutor(
         } else if (hasGradle && termuxBridge.isTermuxInstalled() && settings?.termuxAuthorized == true) {
             "Termux Bridge ready; set runTermuxGradle=true or run `./gradlew assembleDebug` in Termux Terminal."
         } else {
-            "On-device Android Studio / Termux Android SDK required to compile binary .apk; workspace source + Gradle bundle packaged."
+            "On-device Android Studio / Cloud Workspace / Termux Android SDK required to compile binary .apk; workspace source + Gradle bundle packaged."
         }
 
         val relBundle = bundleFile.relativeTo(root).path
@@ -891,6 +1052,41 @@ class ChatToolExecutor(
             projectId = proj.id,
             bundlePath = relBundle
         )
+    }
+
+    private suspend fun execCloudSyncProject(preview: String): ToolExecutionOutcome {
+        val mgr = cloudManager ?: return ToolExecutionOutcome("cloud_sync_project", false, "CloudWorkspaceManager unavailable.", preview)
+        val ws = mgr.getPrimaryWorkspace()
+            ?: return ToolExecutionOutcome("cloud_sync_project", false, "No Cloud Workspace configured. Add a server URL & token in DevTools -> Cloud.", preview)
+        val proj = getOrCreateActiveProject()
+        val res = mgr.syncProjectFiles(ws, proj)
+        return ToolExecutionOutcome("cloud_sync_project", res.success, res.output, ws.name, projectId = proj.id)
+    }
+
+    private suspend fun execCloudExec(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val cmd = strArg(args, "command") ?: return ToolExecutionOutcome("cloud_exec", false, "Missing 'command'.", preview)
+        val mgr = cloudManager ?: return ToolExecutionOutcome("cloud_exec", false, "CloudWorkspaceManager unavailable.", preview)
+        val ws = mgr.getPrimaryWorkspace()
+            ?: return ToolExecutionOutcome("cloud_exec", false, "No Cloud Workspace configured. Add a server URL & token in DevTools -> Cloud.", preview)
+        val res = mgr.executeRemoteCommand(ws, activeProjectIdFlow.value, cmd)
+        return ToolExecutionOutcome("cloud_exec", res.success, res.output, cmd, projectId = activeProjectIdFlow.value)
+    }
+
+    private suspend fun execCloudBuild(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val cmd = strArg(args, "command") ?: "./gradlew assembleDebug"
+        val mgr = cloudManager ?: return ToolExecutionOutcome("cloud_build", false, "CloudWorkspaceManager unavailable.", preview)
+        val ws = mgr.getPrimaryWorkspace()
+            ?: return ToolExecutionOutcome("cloud_build", false, "No Cloud Workspace configured. Add a server URL & token in DevTools -> Cloud.", preview)
+        val res = mgr.triggerRemoteBuild(ws, activeProjectIdFlow.value, cmd)
+        return ToolExecutionOutcome("cloud_build", res.success, res.output, cmd, projectId = activeProjectIdFlow.value)
+    }
+
+    private suspend fun execCloudLogs(preview: String): ToolExecutionOutcome {
+        val mgr = cloudManager ?: return ToolExecutionOutcome("cloud_logs", false, "CloudWorkspaceManager unavailable.", preview)
+        val ws = mgr.getPrimaryWorkspace()
+            ?: return ToolExecutionOutcome("cloud_logs", false, "No Cloud Workspace configured.", preview)
+        val res = mgr.fetchLogsAndArtifacts(ws, activeProjectIdFlow.value)
+        return ToolExecutionOutcome("cloud_logs", res.success, res.output, ws.name, projectId = activeProjectIdFlow.value)
     }
 
     private suspend fun execQueryMemory(args: JsonObject, preview: String): ToolExecutionOutcome {
@@ -926,7 +1122,10 @@ class AutonomousChatAgentLoop(
     private val telemetryDao: MemoryAndTelemetryDao,
     private val resourcePolicyEngine: ResourcePolicyEngine,
     private val agentOrchestrator: AgentOrchestrator,
-    private val toolExecutor: ChatToolExecutor
+    private val toolExecutor: ChatToolExecutor,
+    private val modelRouter: ModelRouter = ModelRouter(),
+    private val settingsDao: SettingsDao? = null,
+    private val projectManager: ProjectWorkspaceManager? = null
 ) {
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
@@ -937,11 +1136,17 @@ class AutonomousChatAgentLoop(
         initialPromptMessages: List<ChatPromptMessage>,
         activeProjectName: String?,
         maxIterations: Int = 12,
+        timeBudgetMs: Long = 240_000L,
+        tokenBudget: Int = 64_000,
+        requestApproval: (suspend (PendingToolApproval) -> Boolean)? = null,
         onProgress: (AgentLoopLiveProgress) -> Unit,
         onStreamingDelta: (String) -> Unit
     ) {
+        val loopStartMs = System.currentTimeMillis()
         val workingMessages = initialPromptMessages.toMutableList()
         val allTraces = mutableListOf<AgentToolTrace>()
+        val callCounts = mutableMapOf<String, Int>()
+
         var touchedFiles = 0
         var createdAgents = 0
         var createdWorkflows = 0
@@ -949,8 +1154,6 @@ class AutonomousChatAgentLoop(
         var totalCostUsd = 0.0
 
         val cappedMax = maxIterations.coerceIn(2, 24)
-
-        // Inject Autonomous Coding Protocol system directive at index 0 / appended to system message
         val toolProtocol = buildAgentProtocolSystemPrompt(activeProjectName, cappedMax)
         if (workingMessages.isNotEmpty() && workingMessages[0].role == "system") {
             workingMessages[0] = workingMessages[0].copy(
@@ -965,10 +1168,28 @@ class AutonomousChatAgentLoop(
                 break
             }
 
+            // Time & Token Budget Loop Guards
+            val elapsedMs = System.currentTimeMillis() - loopStartMs
+            if (elapsedMs > timeBudgetMs) {
+                saveSystemNote(conversation.id, "Autonomous loop stopped safely: time budget (${timeBudgetMs / 1000}s) reached after step ${iteration - 1}.")
+                break
+            }
+            if (totalTokensUsed > tokenBudget) {
+                saveSystemNote(conversation.id, "Autonomous loop stopped safely: token budget ($tokenBudget tokens) reached.")
+                break
+            }
+
             val resCheck = resourcePolicyEngine.canScheduleAgent(0)
             if (!resCheck.allowed) {
                 saveSystemNote(conversation.id, "Autonomous loop paused by Resource Guardian at step $iteration: ${resCheck.reason}")
                 break
+            }
+
+            val stageLabel = when {
+                iteration == 1 -> "UNDERSTAND & PLAN"
+                iteration == cappedMax -> "VERIFY & REPORT"
+                touchedFiles > 0 -> "IMPLEMENT & INSPECT"
+                else -> "DELEGATE & EXECUTE"
             }
 
             onProgress(
@@ -976,58 +1197,89 @@ class AutonomousChatAgentLoop(
                     isRunning = true,
                     currentIteration = iteration,
                     maxIterations = cappedMax,
-                    statusLabel = "Step $iteration/$cappedMax · Requesting ${model.displayName}...",
+                    statusLabel = "Step $iteration/$cappedMax [$stageLabel] · ${model.displayName}...",
+                    stageLabel = stageLabel,
                     recentTraces = allTraces.toList(),
                     touchedFilesCount = touchedFiles,
                     createdAgentsCount = createdAgents,
-                    createdWorkflowsCount = createdWorkflows
+                    createdWorkflowsCount = createdWorkflows,
+                    tokensUsed = totalTokensUsed
                 )
             )
             onStreamingDelta("")
 
+            // Build failover chain prioritizing passed provider/model first
+            val allProviders = providerDao.getProvidersOnce()
+            val allModels = providerDao.getModelsOnce()
+            val settings = settingsDao?.getSettingsOnce()
+            val chain = listOf(provider to model) + modelRouter.selectModelChain(
+                RoutingRequest(ChatMode.AGENT, 2048, requiresTools = true),
+                allProviders,
+                allModels,
+                settings
+            ).mapNotNull { dec ->
+                val p = dec.provider
+                val m = dec.model
+                if (p != null && m != null && (p.id != provider.id || m.id != model.id)) p to m else null
+            }
+
             val sb = StringBuilder()
             var streamErr: String? = null
+            var usedProvider = provider
+            var usedModel = model
             var promptTokens = 0
             var completionTokens = 0
             var latencyMs = 0L
 
-            aiClient.streamCompletion(provider, model, workingMessages).collect { chunk ->
-                when (chunk) {
-                    is StreamChunk.Delta -> {
-                        sb.append(chunk.text)
-                        onStreamingDelta(sb.toString())
-                    }
-                    is StreamChunk.Completed -> {
-                        if (sb.isEmpty() && chunk.fullText.isNotEmpty()) sb.append(chunk.fullText)
-                        promptTokens = chunk.promptTokens
-                        completionTokens = chunk.completionTokens
-                        latencyMs = chunk.latencyMs
-                    }
-                    is StreamChunk.Error -> {
-                        streamErr = chunk.message
+            for ((candProv, candMod) in chain.distinctBy { "${it.first.id}:${it.second.id}" }) {
+                sb.clear()
+                streamErr = null
+                usedProvider = candProv
+                usedModel = candMod
+
+                aiClient.streamCompletion(candProv, candMod, workingMessages).collect { chunk ->
+                    when (chunk) {
+                        is StreamChunk.Delta -> {
+                            sb.append(chunk.text)
+                            onStreamingDelta(sb.toString())
+                        }
+                        is StreamChunk.Completed -> {
+                            if (sb.isEmpty() && chunk.fullText.isNotEmpty()) sb.append(chunk.fullText)
+                            promptTokens = chunk.promptTokens
+                            completionTokens = chunk.completionTokens
+                            latencyMs = chunk.latencyMs
+                        }
+                        is StreamChunk.Error -> {
+                            streamErr = chunk.message
+                        }
                     }
                 }
+
+                val iterCost = (promptTokens / 1000.0) * candMod.inputCostPer1kUsd +
+                    (completionTokens / 1000.0) * candMod.outputCostPer1kUsd
+                totalTokensUsed += (promptTokens + completionTokens)
+                totalCostUsd += iterCost
+
+                providerDao.insertUsage(
+                    APIUsageEntity(
+                        id = UUID.randomUUID().toString(),
+                        providerId = candProv.id,
+                        modelId = candMod.id,
+                        promptTokens = promptTokens,
+                        completionTokens = completionTokens,
+                        estimatedCostUsd = iterCost,
+                        latencyMs = latencyMs,
+                        success = streamErr == null || sb.isNotEmpty(),
+                        errorMessage = streamErr
+                    )
+                )
+
+                if (sb.isNotEmpty()) break
             }
 
             val rawReply = sb.toString()
-            val iterCost = (promptTokens / 1000.0) * model.inputCostPer1kUsd +
-                (completionTokens / 1000.0) * model.outputCostPer1kUsd
-            totalTokensUsed += (promptTokens + completionTokens)
-            totalCostUsd += iterCost
-
-            providerDao.insertUsage(
-                com.example.modules.core.database.APIUsageEntity(
-                    id = UUID.randomUUID().toString(),
-                    providerId = provider.id,
-                    modelId = model.id,
-                    promptTokens = promptTokens,
-                    completionTokens = completionTokens,
-                    estimatedCostUsd = iterCost,
-                    latencyMs = latencyMs,
-                    success = streamErr == null || rawReply.isNotBlank(),
-                    errorMessage = streamErr
-                )
-            )
+            val stepCost = (promptTokens / 1000.0) * usedModel.inputCostPer1kUsd +
+                (completionTokens / 1000.0) * usedModel.outputCostPer1kUsd
 
             if (streamErr != null && rawReply.isBlank()) {
                 chatDao.upsertMessage(
@@ -1035,8 +1287,8 @@ class AutonomousChatAgentLoop(
                         id = UUID.randomUUID().toString(),
                         conversationId = conversation.id,
                         role = "ASSISTANT",
-                        content = "Agent loop interrupted at step $iteration (${provider.name}): $streamErr",
-                        modelLabel = "${model.displayName} · Step $iteration",
+                        content = "Agent loop interrupted at step $iteration (${usedProvider.name}): $streamErr",
+                        modelLabel = "${usedModel.displayName} · Step $iteration",
                         isError = true
                     )
                 )
@@ -1046,22 +1298,20 @@ class AutonomousChatAgentLoop(
             val (narrativeText, parsedCalls) = ToolCallParser.extractCalls(rawReply)
 
             if (parsedCalls.isEmpty()) {
-                // Final assistant answer (no further tool calls)
                 chatDao.upsertMessage(
                     MessageEntity(
                         id = UUID.randomUUID().toString(),
                         conversationId = conversation.id,
                         role = "ASSISTANT",
                         content = rawReply.ifBlank { "(Completed multi-step autonomous run.)" },
-                        modelLabel = "${model.displayName} · Agent Final ($iteration/${cappedMax})",
+                        modelLabel = "${usedModel.displayName} · Agent Final ($iteration/${cappedMax})",
                         tokenCount = promptTokens + completionTokens,
-                        costUsd = iterCost
+                        costUsd = stepCost
                     )
                 )
                 break
             }
 
-            // Record assistant's step thought if any
             if (narrativeText.isNotBlank()) {
                 chatDao.upsertMessage(
                     MessageEntity(
@@ -1069,33 +1319,53 @@ class AutonomousChatAgentLoop(
                         conversationId = conversation.id,
                         role = "ASSISTANT",
                         content = narrativeText,
-                        modelLabel = "${model.displayName} · Step $iteration/$cappedMax",
+                        modelLabel = "${usedModel.displayName} · Step $iteration/$cappedMax",
                         tokenCount = promptTokens + completionTokens,
-                        costUsd = iterCost
+                        costUsd = stepCost
                     )
                 )
             }
 
-            // Execute every tool call in this step sequentially
             val stepTraces = mutableListOf<AgentToolTrace>()
             val observationsText = StringBuilder()
+            var duplicateLoopDetected = false
 
             for (call in parsedCalls) {
                 if (!currentCoroutineContext().isActive || agentOrchestrator.isEmergencyStopped.value) break
+
+                val sig = "${call.tool}:${call.args.toString().hashCode()}"
+                val seenCount = (callCounts[sig] ?: 0) + 1
+                callCounts[sig] = seenCount
+                if (seenCount > 2) {
+                    duplicateLoopDetected = true
+                    val skipTrace = AgentToolTrace(
+                        stepIndex = iteration,
+                        toolName = call.tool,
+                        argsSummary = "Loop guard",
+                        status = "ERROR",
+                        outputSummary = "Skipped duplicate identical tool call '$sig' ($seenCount times). Adjust strategy or finish."
+                    )
+                    stepTraces.add(skipTrace)
+                    observationsText.append("[Loop Guard]: Duplicate call '${call.tool}' skipped because exact same arguments ran $seenCount times.\n\n")
+                    continue
+                }
+
                 onProgress(
                     AgentLoopLiveProgress(
                         isRunning = true,
                         currentIteration = iteration,
                         maxIterations = cappedMax,
                         statusLabel = "Step $iteration/$cappedMax · Running ${call.tool}...",
+                        stageLabel = call.tool.uppercase(),
                         recentTraces = (allTraces + stepTraces).toList(),
                         touchedFilesCount = touchedFiles,
                         createdAgentsCount = createdAgents,
-                        createdWorkflowsCount = createdWorkflows
+                        createdWorkflowsCount = createdWorkflows,
+                        tokensUsed = totalTokensUsed
                     )
                 )
 
-                val outcome = toolExecutor.execute(call)
+                val outcome = toolExecutor.execute(call, requestApproval = requestApproval)
                 if (outcome.success) {
                     when (outcome.toolName.lowercase()) {
                         "write_file", "patch_file" -> touchedFiles++
@@ -1126,7 +1396,6 @@ class AutonomousChatAgentLoop(
             allTraces.addAll(stepTraces)
             val tracesJson = json.encodeToString(stepTraces)
 
-            // Save persistent TOOL execution card message into chat thread
             chatDao.upsertMessage(
                 MessageEntity(
                     id = UUID.randomUUID().toString(),
@@ -1140,14 +1409,16 @@ class AutonomousChatAgentLoop(
                 )
             )
 
-            // Feed assistant turn + tool observations back into conversation context for NEXT AI request
             workingMessages.add(ChatPromptMessage("assistant", rawReply))
             val remaining = cappedMax - iteration
             val observationPrompt = buildString {
                 append("Tool Observations (Step $iteration/$cappedMax):\n")
                 append(observationsText)
+                if (duplicateLoopDetected) {
+                    append("WARNING: Duplicate loop detected. Change your approach or deliver final verified report without repeating the same tool call.\n")
+                }
                 if (remaining > 0) {
-                    append("Continue autonomously ($remaining step(s) remaining). If more files, agents, tasks, workflows, diagnostic fixes, git commits, or build checks are needed, emit the next ```tool_call``` block(s). Only stop emitting ```tool_call``` blocks once everything requested is complete and verified.")
+                    append("Continue autonomously ($remaining step(s) remaining) through PLAN -> DELEGATE -> EXECUTE -> INSPECT -> TEST -> DEBUG -> VERIFY -> SAVE -> REPORT. Emit next ```tool_call``` block(s) if more work/fixes/verification are needed, or respond normally with your final completion report.")
                 } else {
                     append("Step budget reached. Summarize what was built, verified, and any remaining next steps without emitting tool calls.")
                 }
@@ -1164,7 +1435,6 @@ class AutonomousChatAgentLoop(
             )
         }
 
-        // Update conversation totals
         chatDao.upsertConversation(
             conversation.copy(
                 totalTokens = conversation.totalTokens + totalTokensUsed,
@@ -1179,10 +1449,12 @@ class AutonomousChatAgentLoop(
                 currentIteration = cappedMax,
                 maxIterations = cappedMax,
                 statusLabel = "Completed",
+                stageLabel = "REPORTED",
                 recentTraces = allTraces.toList(),
                 touchedFilesCount = touchedFiles,
                 createdAgentsCount = createdAgents,
-                createdWorkflowsCount = createdWorkflows
+                createdWorkflowsCount = createdWorkflows,
+                tokensUsed = totalTokensUsed
             )
         )
     }
@@ -1201,48 +1473,50 @@ class AutonomousChatAgentLoop(
     }
 
     private fun buildAgentProtocolSystemPrompt(activeProjectName: String?, maxSteps: Int): String = """
-AUTONOMOUS MULTI-STEP AGENT CODING PROTOCOL (Up to $maxSteps Request/Response Steps):
-You are operating inside DevOS as a real autonomous coding & orchestration agent.
+AUTONOMOUS MULTI-STEP AGENT DEVELOPMENT ENGINE (11-Stage Execution Cycle · Up to $maxSteps Steps):
+Stages: UNDERSTAND -> PLAN -> DELEGATE -> EXECUTE -> INSPECT -> TEST -> DEBUG -> IMPROVE -> VERIFY -> SAVE -> REPORT.
 Active project workspace: ${activeProjectName ?: "None selected yet (call create_project or list_projects first)"}.
 
 HOW TO EXECUTE MULTIPLE STEPS:
-When you need to inspect, create projects, write/edit code files, create agents/tasks/workflows, commit git, or verify/package a build, output one or more fenced `tool_call` blocks in JSON:
+Output one or more fenced `tool_call` blocks in JSON:
 
 ```tool_call
 {"tool": "create_project", "args": {"name": "MyApp", "description": "Android Kotlin app", "primaryLanguage": "Kotlin"}}
 ```
 
-You can emit multiple ```tool_call``` blocks in one response or work incrementally step-by-step across up to $maxSteps turns. After each response, DevOS executes your tool calls on the real workspace/database and sends the exact tool outputs back to you for your next turn.
-When ALL coding, agents, tasks, workflows, diagnostics, and build verification are finished, respond normally WITHOUT any `tool_call` block to deliver your final report.
+After each response, DevOS executes your tool calls on the real workspace/database/cloud runner and sends exact tool outputs back to you for the next turn.
+Only omit `tool_call` blocks when all requested implementation, testing, diagnostics, git commit, and verification steps are complete.
 
 AVAILABLE TOOLS:
-1. Workspace & Code:
+1. Workspace, Memory & Backup:
    - `create_project`: {"name", "description", "primaryLanguage"} (Kotlin/Java/Python/TypeScript/JavaScript)
-   - `list_projects`: {}
-   - `select_project`: {"projectId"}
-   - `list_files`: {"path"?}
-   - `read_file`: {"path", "startLine"?, "endLine"?}
-   - `write_file`: {"path", "content"} — writes full file and runs static diagnostics automatically
-   - `patch_file`: {"path", "target", "replacement"} — surgical edit
-   - `delete_file`: {"path"}
-   - `search_code`: {"query"}
-   - `run_diagnostics`: {"path"?}
-2. Agents, Tasks & Workflows:
-   - `create_agent`: {"name", "role", "description", "instructions", "approvalPolicy"? ("AUTO_SAFE"|"REQUIRE_FOR_WRITE")}
+   - `list_projects`: {}, `select_project`: {"projectId"}
+   - `index_project_memory`: {} — scans languages, frameworks, dependencies, build configs & known diagnostics into Project Memory
+   - `create_folder`: {"path"}, `create_backup`: {"label"?}
+   - `list_files`: {"path"?}, `read_file`: {"path", "startLine"?, "endLine"?}
+   - `write_file`: {"path", "content"}, `patch_file`: {"path", "target", "replacement"}, `delete_file`: {"path"} (backed up + approval gated)
+   - `search_code`: {"query"}, `run_diagnostics`: {"path"?}
+2. Multi-Agent Orchestration & Workflows:
+   - `create_agent`: {"name", "role", "description", "instructions", "approvalPolicy"?}
    - `list_agents`: {}
-   - `create_task`: {"agentIdOrName"?, "title", "instructions", "steps"?: ["step1", ...], "status"?}
+   - `create_task`: {"agentIdOrName"?, "title", "instructions", "steps"?: [...], "status"?}
    - `run_agent_task`: {"agentIdOrName"?, "title", "instructions", "awaitCompletion"?: true}
-   - `create_workflow`: {"name", "description", "steps": [{"type": "AI_MODEL"|"AGENT"|"MEMORY"|"CONDITIONAL"|"NOTIFICATION", "label": "...", "prompt": "..."}]}
+   - `delegate_subagent`: {"toAgentIdOrName", "title", "instructions", "fromAgentId"?} — shares approved redacted project context
+   - `create_team`: {"name", "description", "agentIds": [...], "executionMode"?}, `run_team`: {"teamIdOrName", "goal"}
+   - `pause_task`: {"taskId"?}, `resume_tasks`: {}, `retry_task`: {"taskId"}
+   - `create_workflow`: {"name", "description", "steps": [{"type": "AI_MODEL"|"AGENT"|"SUBAGENT"|"MEMORY"|"CONDITIONAL"|"RETRY"|"APPROVAL"|"NOTIFICATION", "label": "...", "prompt": "..."}]}
    - `run_workflow`: {"workflowIdOrName", "initialInput"?}
-3. Git, Shell, Build & Memory:
+3. Git, Local/Cloud Execution, Build & Memory:
    - `git_status`: {}, `git_diff`: {}, `git_branch`: {"name"}, `git_commit`: {"message"}
    - `run_terminal`: {"command"}
-   - `build_and_verify_app`: {"runTermuxGradle"?: false} — verifies syntax/structure across all files, generates `builds/<app>_build_bundle.zip` + `BUILD_MANIFEST.json`, and optionally dispatches Gradle APK build via Termux Bridge if installed & authorized.
+   - `build_and_verify_app`: {"runTermuxGradle"?: false} — verifies diagnostics across workspace, packages `builds/<app>_build_bundle.zip` + `BUILD_MANIFEST.json`, and dispatches Termux Gradle if configured
+   - `cloud_sync_project`: {}, `cloud_exec`: {"command"}, `cloud_build`: {"command"?}, `cloud_logs`: {}
    - `query_memory`: {"query"}, `save_memory`: {"title", "content", "scope"?}
 
 RULES:
-- Take initiative: when the owner asks you to build/rebuild an app, create agents, run agents, create tasks/workflows, or verify/package an APK, DO IT directly with real tool calls rather than only writing prose instructions.
-- Always run `run_diagnostics` or inspect `write_file` diagnostics and run `git_commit` + `build_and_verify_app` before finishing.
-- Never claim a binary `.apk` was compiled unless `build_and_verify_app` confirmed Termux Gradle dispatch; otherwise clearly report the verified source bundle path and diagnostics.
+- Every accepted coding request MUST produce real workspace changes (`write_file` / `patch_file`), never code-only replies.
+- Always inspect existing files & `index_project_memory` on existing projects before editing.
+- Always run `run_diagnostics`, `git_commit`, and `build_and_verify_app` before concluding.
+- Never fabricate build/test results or claim a binary `.apk` was compiled unless `cloud_build` or `build_and_verify_app` with Termux confirmed execution succeeded.
 """.trimIndent()
 }

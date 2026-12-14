@@ -6,7 +6,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.modules.aiprovider.ConnectionTestResult
 import com.example.modules.aiprovider.ProviderType
+import com.example.modules.background.AgentBackgroundWorker
 import com.example.modules.background.AgentExecutionService
+import com.example.modules.background.BackgroundEngineMonitor
+import com.example.modules.background.BackgroundEngineStatus
+import com.example.modules.background.WorkflowScheduleWorker
+import com.example.modules.cloud.CloudExecResult
 import com.example.modules.codeeditor.CodeDiagnostic
 import com.example.modules.codeeditor.CodeEditorEngine
 import com.example.modules.core.database.AIModelEntity
@@ -16,6 +21,8 @@ import com.example.modules.core.database.AgentEntity
 import com.example.modules.core.database.AgentTaskEntity
 import com.example.modules.core.database.AgentTeamEntity
 import com.example.modules.core.database.BackupEntity
+import com.example.modules.core.database.CloudExecutionLogEntity
+import com.example.modules.core.database.CloudWorkspaceEntity
 import com.example.modules.core.database.ExecutionLogEntity
 import com.example.modules.core.database.MCPServerEntity
 import com.example.modules.core.database.MemoryEntryEntity
@@ -24,11 +31,13 @@ import com.example.modules.core.database.PluginEntity
 import com.example.modules.core.database.PluginPermissionEntity
 import com.example.modules.core.database.ProjectEntity
 import com.example.modules.core.database.ProjectFileEntity
+import com.example.modules.core.database.ProjectMemoryProfileEntity
 import com.example.modules.core.database.SkillEntity
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.core.database.WorkflowEntity
 import com.example.modules.core.database.WorkflowExecutionEntity
 import com.example.modules.core.database.WorkflowNodeEntity
+import com.example.modules.core.database.WorkflowScheduleEntity
 import com.example.modules.git.GitCommitRecord
 import com.example.modules.git.GitHubIssueItem
 import com.example.modules.git.GitHubRepoSummary
@@ -116,6 +125,22 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     val backups: StateFlow<List<BackupEntity>> = container.backupManager.observeBackups()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val cloudWorkspaces: StateFlow<List<CloudWorkspaceEntity>> = container.cloudWorkspaceManager.observeWorkspaces()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cloudLogs: StateFlow<List<CloudExecutionLogEntity>> = container.cloudWorkspaceManager.observeExecutionLogs()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val projectMemoryProfiles: StateFlow<List<ProjectMemoryProfileEntity>> =
+        container.database.memoryAndTelemetryDao().observeProjectMemoryProfiles()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val workflowSchedules: StateFlow<List<WorkflowScheduleEntity>> =
+        container.database.cloudDao().observeWorkflowSchedules()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val backgroundEngineStatus: StateFlow<BackgroundEngineStatus> = BackgroundEngineMonitor.status
+
     val resourceState: StateFlow<DeviceResourceState> = container.resourcePolicyEngine.state
 
     // Security PIN Lock Gate
@@ -181,6 +206,10 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     val providerTestResult: StateFlow<Pair<String, ConnectionTestResult>?> = _providerTestResult.asStateFlow()
     private val _mcpToolOutput = MutableStateFlow<String?>(null)
     val mcpToolOutput: StateFlow<String?> = _mcpToolOutput.asStateFlow()
+    private val _cloudTerminalOutput = MutableStateFlow("Cloud Workspace ready. Configure an HTTPS or local Docker/DevOS runner URL.\n")
+    val cloudTerminalOutput: StateFlow<String> = _cloudTerminalOutput.asStateFlow()
+    private val _cloudTestResult = MutableStateFlow<CloudExecResult?>(null)
+    val cloudTestResult: StateFlow<CloudExecResult?> = _cloudTestResult.asStateFlow()
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
@@ -364,13 +393,14 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
         viewModelScope.launch { container.agentOrchestrator.deleteCustomAgent(id) }
     }
 
-    fun createTeam(name: String, description: String, orderedAgentIds: List<String>) {
+    fun createTeam(name: String, description: String, orderedAgentIds: List<String>, executionMode: String = "SEQUENTIAL") {
         viewModelScope.launch {
             val team = AgentTeamEntity(
                 id = "team_" + UUID.randomUUID().toString().take(8),
                 name = name.trim(),
                 description = description.trim(),
                 agentIdsOrderedJson = JSONArray(orderedAgentIds).toString(),
+                executionMode = executionMode,
                 sharedProjectId = container.activeProjectId.value
             )
             container.agentOrchestrator.saveTeam(team)
@@ -379,11 +409,35 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
 
     fun runTeam(team: AgentTeamEntity, goal: String) {
         AgentExecutionService.startFromForeground(container.context, "Team ${team.name}")
-        viewModelScope.launch { container.agentOrchestrator.runTeamSequentially(team, goal) }
+        viewModelScope.launch {
+            if (team.executionMode == "LIMITED_PARALLEL") {
+                val ids = runCatching {
+                    val arr = JSONArray(team.agentIdsOrderedJson)
+                    (0 until arr.length()).map { arr.getString(it) }
+                }.getOrDefault(emptyList())
+                val assignments = ids.map { id -> Triple(id, "${team.name}: Parallel Step", goal) }
+                container.agentOrchestrator.executeMultipleAgents(assignments, team.sharedProjectId, allowLimitedParallel = true)
+            } else {
+                container.agentOrchestrator.runTeamSequentially(team, goal)
+            }
+        }
     }
 
     fun approveTask(taskId: String) {
         viewModelScope.launch { container.agentOrchestrator.approveAndResumeTask(taskId) }
+    }
+
+    fun retryAgentTask(taskId: String) {
+        AgentExecutionService.startFromForeground(container.context, "Retrying task")
+        viewModelScope.launch {
+            val res = container.agentOrchestrator.retryFailedTask(taskId)
+            _toastMessage.value = if (res != null) "Retry ${res.status.lowercase()}" else "Task not found"
+        }
+    }
+
+    fun triggerBackgroundQueueNow() {
+        AgentBackgroundWorker.enqueueQueuedRecovery(container.context)
+        _toastMessage.value = "WorkManager background queue scheduled"
     }
 
     fun pauseTask(taskId: String) {
@@ -458,6 +512,14 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun analyzeActiveProjectMemory() {
+        val project = projects.value.firstOrNull { it.id == container.activeProjectId.value } ?: return
+        viewModelScope.launch {
+            val profile = container.projectManager.analyzeAndIndexProjectMemory(project)
+            _toastMessage.value = "Indexed ${project.name}: ${profile.lastBuildStatus} (${profile.completionPct}%)"
+        }
+    }
+
     fun runAutonomousProjectPipeline(project: ProjectEntity, directive: String) {
         val manager = agents.value.firstOrNull { it.id == "agent_main_manager" } ?: return
         val filesSummary = _activeProjectFiles.value.joinToString("\n") { "${it.relativePath} (${it.language}, ${it.sizeBytes}B)" }
@@ -471,6 +533,96 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
         AgentExecutionService.startFromForeground(container.context, "Project: ${project.name}")
         container.agentOrchestrator.enqueueAndRunTask(manager, "Autonomous: ${project.name}", prompt, projectId = project.id)
         _toastMessage.value = "Autonomous pipeline started for ${project.name}"
+    }
+
+    // --- Cloud Coding Workspaces ---
+    fun saveCloudWorkspace(
+        existingId: String?,
+        name: String,
+        serverUrl: String,
+        rawToken: String,
+        workspaceId: String,
+        containerImage: String,
+        rawEnvJson: String
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                container.cloudWorkspaceManager.saveWorkspaceProfile(
+                    existingId = existingId,
+                    name = name,
+                    serverUrl = serverUrl,
+                    rawAuthToken = rawToken,
+                    workspaceId = workspaceId,
+                    containerImage = containerImage,
+                    rawEnvVarsJson = rawEnvJson
+                )
+            }.onSuccess { saved ->
+                _toastMessage.value = "Saved Cloud Workspace '${saved.name}' (token Keystore-encrypted)"
+            }.onFailure { err ->
+                _toastMessage.value = "Cloud config error: ${err.message}"
+            }
+        }
+    }
+
+    fun testCloudConnection(workspace: CloudWorkspaceEntity) {
+        viewModelScope.launch {
+            val res = container.cloudWorkspaceManager.testConnection(workspace)
+            _cloudTestResult.value = res
+            _cloudTerminalOutput.value += "\n[health] ${res.output}\n"
+            container.resourcePolicyEngine.refreshTelemetry()
+        }
+    }
+
+    fun syncActiveProjectToCloud(workspace: CloudWorkspaceEntity) {
+        val project = projects.value.firstOrNull { it.id == container.activeProjectId.value }
+        if (project == null) {
+            _toastMessage.value = "Select or create a local project first."
+            return
+        }
+        viewModelScope.launch {
+            val res = container.cloudWorkspaceManager.syncProjectFiles(workspace, project)
+            _cloudTerminalOutput.value += "\n[sync ${project.name}] exit=${res.exitCode}\n${res.output}\n"
+            _toastMessage.value = if (res.success) "Synced ${project.name} to ${workspace.name}" else "Cloud sync failed"
+        }
+    }
+
+    fun runCloudCommand(workspace: CloudWorkspaceEntity, command: String) {
+        if (command.isBlank()) return
+        viewModelScope.launch {
+            _cloudTerminalOutput.value += "\ncloud$ $command\n"
+            val res = container.cloudWorkspaceManager.executeRemoteCommand(workspace, container.activeProjectId.value, command)
+            _cloudTerminalOutput.value += "${res.output}\n(exit=${res.exitCode}, ${res.durationMs}ms)\n"
+        }
+    }
+
+    fun runCloudBuild(workspace: CloudWorkspaceEntity, command: String = "./gradlew assembleDebug") {
+        viewModelScope.launch {
+            _cloudTerminalOutput.value += "\n[cloud build] $command\n"
+            val res = container.cloudWorkspaceManager.triggerRemoteBuild(workspace, container.activeProjectId.value, command)
+            _cloudTerminalOutput.value += "${res.output}\n"
+            res.artifactUrl?.let { _cloudTerminalOutput.value += "Artifact: $it\n" }
+            _toastMessage.value = if (res.success) "Cloud build succeeded" else "Cloud build failed (${res.exitCode})"
+        }
+    }
+
+    fun runCloudTests(workspace: CloudWorkspaceEntity, command: String = "./gradlew testDebugUnitTest") {
+        viewModelScope.launch {
+            _cloudTerminalOutput.value += "\n[cloud test] $command\n"
+            val res = container.cloudWorkspaceManager.triggerRemoteTests(workspace, container.activeProjectId.value, command)
+            _cloudTerminalOutput.value += "${res.output}\n"
+            _toastMessage.value = if (res.success) "Cloud tests passed" else "Cloud tests failed (${res.exitCode})"
+        }
+    }
+
+    fun fetchCloudLogs(workspace: CloudWorkspaceEntity) {
+        viewModelScope.launch {
+            val res = container.cloudWorkspaceManager.fetchLogsAndArtifacts(workspace, container.activeProjectId.value)
+            _cloudTerminalOutput.value += "\n[logs]\n${res.output}\n"
+        }
+    }
+
+    fun deleteCloudWorkspace(id: String) {
+        viewModelScope.launch { container.cloudWorkspaceManager.deleteWorkspace(id) }
     }
 
     // --- Code Editor ---
@@ -824,6 +976,63 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun deleteWorkflow(id: String) { viewModelScope.launch { container.workflowEngine.deleteWorkflow(id) } }
+
+    fun duplicateWorkflow(wf: WorkflowEntity) {
+        viewModelScope.launch {
+            val copy = container.workflowEngine.duplicateWorkflow(wf)
+            _toastMessage.value = "Duplicated '${copy.name}'"
+        }
+    }
+
+    fun importWorkflowJson(rawJson: String) {
+        viewModelScope.launch {
+            runCatching {
+                container.workflowEngine.importWorkflowJson(rawJson)
+            }.onSuccess { wf ->
+                openWorkflowEditor(wf)
+                _toastMessage.value = "Imported workflow '${wf.name}'"
+            }.onFailure { err ->
+                _toastMessage.value = "Import error: ${err.message}"
+            }
+        }
+    }
+
+    fun exportEditingWorkflowJson(): String? {
+        val wf = _editingWorkflow.value ?: return null
+        return container.workflowEngine.exportWorkflowJson(wf, _editingNodes.value)
+    }
+
+    fun scheduleWorkflow(wf: WorkflowEntity, intervalMinutes: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            val existing = workflowSchedules.value.firstOrNull { it.workflowId == wf.id }
+            val entity = WorkflowScheduleEntity(
+                id = existing?.id ?: ("sched_" + UUID.randomUUID().toString().take(8)),
+                workflowId = wf.id,
+                triggerType = "INTERVAL",
+                intervalMinutes = intervalMinutes.coerceAtLeast(15L),
+                isEnabled = enabled,
+                lastRunAt = existing?.lastRunAt,
+                lastStatus = existing?.lastStatus ?: "IDLE"
+            )
+            container.database.cloudDao().upsertSchedule(entity)
+            if (enabled) WorkflowScheduleWorker.ensurePeriodicSchedule(container.context)
+            _toastMessage.value = if (enabled) "Scheduled '${wf.name}' every ${entity.intervalMinutes}m" else "Schedule paused"
+        }
+    }
+
+    fun approveAndResumeWorkflow(exec: WorkflowExecutionEntity) {
+        viewModelScope.launch {
+            val wf = container.database.workflowDao().getWorkflow(exec.workflowId) ?: return@launch
+            val resumed = container.workflowEngine.executeWorkflow(
+                workflow = wf,
+                approvalGranted = true,
+                startFromNodeId = exec.currentNodeId
+            ) { traces ->
+                _nodeTraces.value = traces
+            }
+            _toastMessage.value = "Resumed workflow -> ${resumed.status}"
+        }
+    }
 
     // --- Memory, Storage & Backup ---
     fun addMemory(scope: String, title: String, content: String) {
