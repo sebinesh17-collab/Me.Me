@@ -49,6 +49,7 @@ data class DeviceResourceState(
     val networkTransport: String = "Offline",
     val backgroundWorkerStatus: String = "Standby",
     val cloudConnected: Boolean = false,
+    val lowBatteryOverrideEnabled: Boolean = true,
     val concurrencyCap: Int = 1,
     val policyMessage: String = "Nominal — sequential low-RAM mode"
 )
@@ -139,23 +140,25 @@ class ResourcePolicyEngine(
         val settings = settingsDao.getSettingsOnce()
         val ramFloor = settings?.ramLowThresholdMb ?: 250
         val batFloor = settings?.batteryLowThresholdPct ?: 20
+        val allowLowBat = settings?.allowLowBatteryExecution ?: true
         val configuredCap = settings?.maxConcurrentAgents ?: 1
         val isLowRamMeasured = totalRamMb > 0L && (memInfo.lowMemory || availRamMb < ramFloor)
 
         val effectiveCap = when {
-            resolvedThermal == ThermalState.CRITICAL || resolvedThermal == ThermalState.HOT -> 0
+            resolvedThermal == ThermalState.CRITICAL -> 0
             isLowRamMeasured -> 0
-            !isCharging && batteryPct < batFloor -> 0
+            !allowLowBat && !isCharging && batteryPct < batFloor -> 0
             totalRamMb in 1L..3500L -> 1 // Enforce sequential mode on <=3GB RAM devices
             else -> configuredCap.coerceIn(1, 2)
         }
 
         val policyMsg = when {
-            resolvedThermal == ThermalState.CRITICAL -> "CRITICAL thermal state — non-essential agents paused"
-            resolvedThermal == ThermalState.HOT -> "Device HOT — throttling execution"
+            resolvedThermal == ThermalState.CRITICAL -> "CRITICAL thermal state — emergency safety pause"
+            resolvedThermal == ThermalState.HOT -> "Device HOT — sequential low-power mode active"
             resolvedThermal == ThermalState.RECOVERY -> "Thermal RECOVERY — gradual resume"
             isLowRamMeasured -> "Low RAM (${availRamMb}MB free) — new agents gated"
-            !isCharging && batteryPct < batFloor -> "Battery ${batteryPct}% (< ${batFloor}%) — conserving power"
+            !allowLowBat && !isCharging && batteryPct < batFloor -> "Battery ${batteryPct}% (< ${batFloor}%) — conserving power"
+            allowLowBat && !isCharging && batteryPct < batFloor -> "Battery ${batteryPct}% · 1% Persistence Override ON"
             freeStorageMb < 500L -> "Low storage (${freeStorageMb}MB free) — cleanup advised"
             else -> "Healthy (${availRamMb}MB RAM free · $transport · cap $effectiveCap)"
         }
@@ -177,6 +180,7 @@ class ResourcePolicyEngine(
             networkTransport = transport,
             backgroundWorkerStatus = bgStatus.workerStatus,
             cloudConnected = cloudConnected,
+            lowBatteryOverrideEnabled = allowLowBat,
             concurrencyCap = effectiveCap,
             policyMessage = policyMsg
         )

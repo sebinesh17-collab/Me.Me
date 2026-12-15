@@ -120,6 +120,7 @@ fun DevOSAppRoot(
     val isUnlocked by workstationViewModel.isUnlocked.collectAsStateWithLifecycle()
     val resource by workstationViewModel.resourceState.collectAsStateWithLifecycle()
     val tasks by workstationViewModel.tasks.collectAsStateWithLifecycle()
+    val queuedPrompts by workstationViewModel.queuedPrompts.collectAsStateWithLifecycle()
     val toast by workstationViewModel.toastMessage.collectAsStateWithLifecycle()
 
     val isExpanded = widthSizeClass != WindowWidthSizeClass.Compact
@@ -179,7 +180,8 @@ fun DevOSAppRoot(
             BackHandler { closeSecondary() }
         }
 
-        val runningCount = tasks.count { it.status == "RUNNING" }
+        val runningCount = tasks.count { it.status == "RUNNING" } +
+            queuedPrompts.count { it.status in listOf("QUEUED", "RUNNING") }
         val thermalColor = when (resource.thermalState) {
             ThermalState.NORMAL -> EmeraldPrimary
             ThermalState.WARM, ThermalState.RECOVERY -> AmberWarn
@@ -200,7 +202,7 @@ fun DevOSAppRoot(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable { openSecondary("CONTROL") }
@@ -209,11 +211,11 @@ fun DevOSAppRoot(
                         ) {
                             Text("DevOS", style = MaterialTheme.typography.titleMedium, color = EmeraldPrimary)
                             StatusPill(
-                                label = "${resource.availableRamMb}MB · ${resource.thermalState.label}",
+                                label = "${resource.batteryPercent}% · ${resource.availableRamMb}MB",
                                 color = thermalColor
                             )
                             if (runningCount > 0) {
-                                StatusPill("$runningCount active", CyanAccent)
+                                StatusPill("$runningCount 24/7", CyanAccent)
                             }
                         }
 

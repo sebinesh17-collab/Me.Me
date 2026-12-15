@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.UserManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -28,8 +30,13 @@ import androidx.work.WorkerParameters
 import com.example.DevOSApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.modules.aiprovider.ChatPromptMessage
+import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.ExecutionLogEntity
+import com.example.modules.core.database.MessageEntity
 import com.example.modules.core.database.NotificationEntity
+import com.example.modules.modelrouter.ChatMode
+import com.example.modules.modelrouter.RoutingRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +48,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -49,7 +58,8 @@ data class BackgroundEngineStatus(
     val activeSummary: String = "Idle",
     val workerStatus: String = "Standby",
     val lastRecoveryAt: Long? = null,
-    val lastMemoryTrimLevel: Int? = null
+    val lastMemoryTrimLevel: Int? = null,
+    val queuedPromptsCount: Int = 0
 )
 
 object BackgroundEngineMonitor {
@@ -58,6 +68,26 @@ object BackgroundEngineMonitor {
 
     fun update(transform: (BackgroundEngineStatus) -> BackgroundEngineStatus) {
         _status.value = transform(_status.value)
+    }
+}
+
+object WakeLockHelper {
+    fun acquirePartial(context: Context, tag: String, timeoutMs: Long = 20 * 60_000L): PowerManager.WakeLock? {
+        return runCatching {
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DevOS:$tag")?.apply {
+                setReferenceCounted(false)
+                acquire(timeoutMs)
+            }
+        }.getOrNull()
+    }
+
+    fun releaseQuietly(wakeLock: PowerManager.WakeLock?) {
+        runCatching {
+            if (wakeLock != null && wakeLock.isHeld) {
+                wakeLock.release()
+            }
+        }
     }
 }
 
@@ -91,6 +121,7 @@ object NotificationChannels {
 class AgentExecutionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorLoopJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -104,6 +135,7 @@ class AgentExecutionService : Service() {
                     BackgroundEngineMonitor.update {
                         it.copy(foregroundServiceActive = false, activeSummary = "Paused by owner")
                     }
+                    WakeLockHelper.releaseQuietly(wakeLock)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -115,6 +147,7 @@ class AgentExecutionService : Service() {
                     BackgroundEngineMonitor.update {
                         it.copy(foregroundServiceActive = false, activeSummary = "Stopped by owner")
                     }
+                    WakeLockHelper.releaseQuietly(wakeLock)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -122,7 +155,7 @@ class AgentExecutionService : Service() {
             }
         }
 
-        val summary = intent?.getStringExtra(EXTRA_TASK_SUMMARY) ?: "Autonomous workstation active"
+        val summary = intent?.getStringExtra(EXTRA_TASK_SUMMARY) ?: "Autonomous 24/7 workstation active"
         val notification = buildNotification(summary)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceCompat.startForeground(
@@ -135,6 +168,10 @@ class AgentExecutionService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        if (wakeLock == null || wakeLock?.isHeld == false) {
+            wakeLock = WakeLockHelper.acquirePartial(this, "AgentForegroundService", 30 * 60_000L)
+        }
+
         BackgroundEngineMonitor.update {
             it.copy(foregroundServiceActive = true, activeSummary = summary)
         }
@@ -145,30 +182,52 @@ class AgentExecutionService : Service() {
             while (isActive) {
                 val res = container.resourcePolicyEngine.refreshTelemetry()
                 val unfinished = container.database.agentDao().getUnfinishedTasks()
-                val runningCount = unfinished.count { it.status == "RUNNING" }
-                val queuedCount = unfinished.count { it.status == "QUEUED" }
+                val pendingQueue = container.database.chatDao().getPendingQueuedPromptsOnce()
+                val runningCount = unfinished.count { it.status == "RUNNING" } +
+                    pendingQueue.count { it.status == "RUNNING" }
+                val queuedCount = unfinished.count { it.status == "QUEUED" } +
+                    pendingQueue.count { it.status == "QUEUED" }
+
                 if (res.concurrencyCap == 0 && runningCount > 0) {
                     container.agentOrchestrator.pauseAll()
                     BackgroundEngineMonitor.update {
-                        it.copy(activeSummary = "Paused: ${res.policyMessage}")
+                        it.copy(activeSummary = "Paused: ${res.policyMessage}", queuedPromptsCount = pendingQueue.size)
                     }
                     break
                 }
                 if (queuedCount > 0 && runningCount == 0 && !container.agentOrchestrator.isEmergencyStopped.value) {
                     container.agentOrchestrator.resumeSafeTasks()
+                    if (pendingQueue.any { it.status == "QUEUED" }) {
+                        val settings = container.database.settingsDao().getSettingsOnce()
+                        AgentBackgroundWorker.enqueueQueuedRecovery(
+                            context = applicationContext,
+                            requireBatteryNotLow = !(settings?.allowLowBatteryExecution ?: true)
+                        )
+                    }
                 }
+                val liveSummary = "$runningCount active · $queuedCount queued · ${res.batteryPercent}% ${res.thermalState.label}"
                 BackgroundEngineMonitor.update {
                     it.copy(
                         foregroundServiceActive = true,
-                        activeSummary = "$runningCount running · $queuedCount queued · ${res.thermalState.label}"
+                        activeSummary = liveSummary,
+                        queuedPromptsCount = pendingQueue.size
                     )
                 }
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(NOTIFICATION_ID, buildNotification(liveSummary))
+
                 delay(4_000L)
                 val updatedUnfinished = container.database.agentDao().getUnfinishedTasks()
-                if (updatedUnfinished.none { it.status == "RUNNING" || it.status == "QUEUED" }) {
+                val updatedQueue = container.database.chatDao().getPendingQueuedPromptsOnce()
+                if (updatedUnfinished.none { it.status == "RUNNING" || it.status == "QUEUED" } &&
+                    updatedQueue.none { it.status == "RUNNING" || it.status == "QUEUED" }
+                ) {
                     break
                 }
             }
+            WakeLockHelper.releaseQuietly(wakeLock)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
         return START_REDELIVER_INTENT
     }
@@ -211,7 +270,7 @@ class AgentExecutionService : Service() {
 
         return NotificationCompat.Builder(this, NotificationChannels.CHANNEL_AGENT_EXECUTION)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("DevOS Agent Execution")
+            .setContentTitle("DevOS 24/7 Autonomous Engine")
             .setContentText(summary)
             .setOngoing(true)
             .setContentIntent(openPending)
@@ -222,6 +281,8 @@ class AgentExecutionService : Service() {
 
     override fun onDestroy() {
         BackgroundEngineMonitor.update { it.copy(foregroundServiceActive = false, activeSummary = "Idle") }
+        WakeLockHelper.releaseQuietly(wakeLock)
+        wakeLock = null
         monitorLoopJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -261,42 +322,72 @@ class TaskRecoveryWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? DevOSApplication ?: return Result.success()
         val container = app.container
+        val chatDao = container.database.chatDao()
+        val settings = container.database.settingsDao().getSettingsOnce()
+        val allowLowBattery = settings?.allowLowBatteryExecution ?: true
+
         val unfinished = container.database.agentDao().getUnfinishedTasks()
-        if (unfinished.isNotEmpty()) {
-            val staleRunning = unfinished.filter { it.status == "RUNNING" }
-            staleRunning.forEach { stale ->
-                val cp = container.database.agentDao().getLatestCheckpoint(stale.id)
-                container.database.agentDao().upsertTask(
-                    stale.copy(
-                        status = "PAUSED",
-                        checkpointSummary = "Recovered after restart (step ${cp?.stepIndex ?: stale.currentStep})"
-                    )
+        val staleRunning = unfinished.filter { it.status == "RUNNING" }
+        staleRunning.forEach { stale ->
+            val cp = container.database.agentDao().getLatestCheckpoint(stale.id)
+            container.database.agentDao().upsertTask(
+                stale.copy(
+                    status = "PAUSED",
+                    checkpointSummary = "Recovered after restart/reboot (step ${cp?.stepIndex ?: stale.currentStep})"
                 )
-            }
-            val queued = unfinished.filter { it.status == "QUEUED" }
-            if (queued.isNotEmpty()) {
-                AgentBackgroundWorker.enqueueQueuedRecovery(applicationContext)
+            )
+        }
+        val queuedTasks = unfinished.filter { it.status == "QUEUED" }
+
+        // Recover any 24/7 queued chat prompts interrupted by app close or device reboot
+        val pendingPrompts = chatDao.getPendingQueuedPromptsOnce()
+        pendingPrompts.filter { it.status == "RUNNING" }.forEach { interrupted ->
+            chatDao.upsertQueuedPrompt(
+                interrupted.copy(
+                    status = "QUEUED",
+                    lastStepSummary = "Auto-recovered after reboot/restart at step ${interrupted.currentIteration}",
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+
+        if (unfinished.isNotEmpty() || pendingPrompts.isNotEmpty()) {
+            if (queuedTasks.isNotEmpty() || pendingPrompts.isNotEmpty()) {
+                AgentBackgroundWorker.enqueueQueuedRecovery(
+                    context = applicationContext,
+                    requireNetwork = false,
+                    requireBatteryNotLow = !allowLowBattery
+                )
             }
             container.database.memoryAndTelemetryDao().insertNotification(
                 NotificationEntity(
                     id = UUID.randomUUID().toString(),
                     category = "SYSTEM",
-                    title = "Task Recovery Available",
-                    message = "${unfinished.size} unfinished agent task(s) detected (${queued.size} queued, ${staleRunning.size} checkpointed).",
-                    requiresAction = staleRunning.isNotEmpty()
+                    title = "24/7 Task Recovery",
+                    message = "${unfinished.size} agent task(s) & ${pendingPrompts.size} queued coding prompt(s) auto-resumed.",
+                    requiresAction = false
                 )
             )
             BackgroundEngineMonitor.update {
                 it.copy(
-                    workerStatus = "Recovered ${unfinished.size} task(s)",
-                    lastRecoveryAt = System.currentTimeMillis()
+                    workerStatus = "Recovered ${unfinished.size} task(s), ${pendingPrompts.size} queued prompt(s)",
+                    lastRecoveryAt = System.currentTimeMillis(),
+                    queuedPromptsCount = pendingPrompts.size
                 )
             }
         } else {
             BackgroundEngineMonitor.update {
-                it.copy(workerStatus = "Verified clean", lastRecoveryAt = System.currentTimeMillis())
+                it.copy(
+                    workerStatus = "Verified clean",
+                    lastRecoveryAt = System.currentTimeMillis(),
+                    queuedPromptsCount = 0
+                )
             }
         }
+        WorkflowScheduleWorker.ensurePeriodicSchedule(
+            context = applicationContext,
+            requireBatteryNotLow = !allowLowBattery
+        )
         return Result.success()
     }
 
@@ -327,37 +418,243 @@ class AgentBackgroundWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? DevOSApplication ?: return Result.success()
         val container = app.container
-        BackgroundEngineMonitor.update { it.copy(workerStatus = "Executing queued tasks") }
+        val chatDao = container.database.chatDao()
+        val wakeLock = WakeLockHelper.acquirePartial(applicationContext, "AgentBackgroundWorker", 25 * 60_000L)
 
-        val resource = container.resourcePolicyEngine.refreshTelemetry()
-        if (resource.concurrencyCap == 0) {
-            BackgroundEngineMonitor.update { it.copy(workerStatus = "Deferred: ${resource.policyMessage}") }
-            return Result.retry()
-        }
+        try {
+            BackgroundEngineMonitor.update { it.copy(workerStatus = "Running 24/7 autonomous queue") }
 
-        val resumed = container.agentOrchestrator.resumeSafeTasks()
-        container.database.memoryAndTelemetryDao().insertLog(
-            ExecutionLogEntity(
-                id = UUID.randomUUID().toString(),
-                level = "INFO",
-                sourceModule = "background-worker",
-                message = "WorkManager processed background queue (dispatched $resumed task(s))."
+            val resource = container.resourcePolicyEngine.refreshTelemetry()
+            if (resource.concurrencyCap == 0) {
+                BackgroundEngineMonitor.update { it.copy(workerStatus = "Deferred: ${resource.policyMessage}") }
+                return Result.retry()
+            }
+
+            val resumed = container.agentOrchestrator.resumeSafeTasks()
+            val pendingPrompts = chatDao.getPendingQueuedPromptsOnce()
+            var completedQueueCount = 0
+
+            for (item in pendingPrompts) {
+                if (container.agentOrchestrator.isEmergencyStopped.value) {
+                    chatDao.upsertQueuedPrompt(
+                        item.copy(status = "PAUSED", lastStepSummary = "Paused by owner stop", updatedAt = System.currentTimeMillis())
+                    )
+                    break
+                }
+
+                val settings = container.database.settingsDao().getSettingsOnce()
+                val providers = container.database.aiProviderDao().getProvidersOnce()
+                val models = container.database.aiProviderDao().getModelsOnce()
+
+                val conversation = chatDao.getConversation(item.conversationId) ?: ConversationEntity(
+                    id = item.conversationId,
+                    title = item.title.take(40).ifBlank { "24/7 Autonomous Run" },
+                    mode = ChatMode.AGENT.name,
+                    projectId = item.projectId ?: container.activeProjectId.value ?: settings?.activeProjectId,
+                    selectedProviderId = settings?.activeProviderId,
+                    selectedModelId = settings?.activeModelId
+                ).also { chatDao.upsertConversation(it) }
+
+                val route = container.modelRouter.selectModel(
+                    RoutingRequest(
+                        mode = ChatMode.AGENT,
+                        estimatedContextTokens = 8192,
+                        requiresTools = true,
+                        explicitProviderId = conversation.selectedProviderId ?: settings?.activeProviderId,
+                        explicitModelId = conversation.selectedModelId ?: settings?.activeModelId
+                    ),
+                    providers,
+                    models,
+                    settings
+                )
+
+                val prov = route.provider
+                val mod = route.model
+                if (prov == null || mod == null) {
+                    chatDao.upsertQueuedPrompt(
+                        item.copy(
+                            status = "FAILED",
+                            error = "No enabled AI provider/model configured.",
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    continue
+                }
+
+                val targetProjId = item.projectId ?: conversation.projectId ?: settings?.activeProjectId
+                if (!targetProjId.isNullOrBlank()) {
+                    container.activeProjectId.value = targetProjId
+                }
+                val activeProj = targetProjId?.let { container.database.projectDao().getProject(it) }
+
+                chatDao.upsertQueuedPrompt(
+                    item.copy(
+                        status = "RUNNING",
+                        lastStepSummary = "Starting autonomous coding with ${mod.displayName}",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+
+                val researchPaths = runCatching {
+                    val arr = JSONArray(item.researchFilePathsJson)
+                    (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { p -> p.isNotBlank() } }
+                }.getOrDefault(emptyList())
+
+                val researchContent = buildString {
+                    if (activeProj != null && researchPaths.isNotEmpty()) {
+                        append("\n\nAttached Research / Specification Files in Workspace '${activeProj.name}':\n")
+                        for (rel in researchPaths) {
+                            val txt = runCatching {
+                                container.projectManager.readFile(activeProj, rel)
+                            }.getOrDefault("")
+                            val preview = if (txt.isBlank()) "(binary/unreadable or not found at $rel)" else txt.take(12_000)
+                            append("--- BEGIN RESEARCH FILE: $rel ---\n$preview\n--- END RESEARCH FILE: $rel ---\n")
+                        }
+                    }
+                }
+
+                val resumeNote = if (item.currentIteration > 0) {
+                    "\n\n[BACKGROUND RECOVERY RESUME] Continuing previous run from step ${item.currentIteration}. Last progress: ${item.lastStepSummary}. Inspect existing workspace files first, keep going until 100% complete."
+                } else ""
+
+                val fullUserPrompt = "${item.promptText}$researchContent$resumeNote"
+                val existingHistory = chatDao.getMessagesOnce(conversation.id)
+                if (existingHistory.none { it.role == "USER" && it.content.contains(item.promptText.take(80)) }) {
+                    chatDao.upsertMessage(
+                        MessageEntity(
+                            id = UUID.randomUUID().toString(),
+                            conversationId = conversation.id,
+                            role = "USER",
+                            content = "[24/7 Autonomous Task: ${item.title}]\n${item.promptText}"
+                        )
+                    )
+                }
+
+                val sysPrompt = buildString {
+                    if (!settings?.customSystemPrompt.isNullOrBlank()) {
+                        append(settings!!.customSystemPrompt)
+                    } else {
+                        append("You are Personal AI Developer OS.")
+                    }
+                    if (activeProj != null) {
+                        append("\nActive Project: ${activeProj.name} (${activeProj.primaryLanguage}, root=${activeProj.rootPath})")
+                    }
+                }
+                val promptMessages = mutableListOf(ChatPromptMessage("system", sysPrompt))
+                chatDao.getMessagesOnce(conversation.id).takeLast(10).forEach { m ->
+                    val r = when (m.role) {
+                        "USER" -> "user"
+                        "ASSISTANT" -> "assistant"
+                        else -> "user"
+                    }
+                    if (m.content.isNotBlank()) promptMessages.add(ChatPromptMessage(r, m.content))
+                }
+                if (promptMessages.lastOrNull()?.role != "user") {
+                    promptMessages.add(ChatPromptMessage("user", fullUserPrompt))
+                } else {
+                    val last = promptMessages.removeAt(promptMessages.lastIndex)
+                    promptMessages.add(ChatPromptMessage("user", "${last.content}\n$researchContent$resumeNote"))
+                }
+
+                var loopErr: String? = null
+                runCatching {
+                    container.autonomousChatAgentLoop.runLoop(
+                        conversation = conversation,
+                        provider = prov,
+                        model = mod,
+                        initialPromptMessages = promptMessages,
+                        activeProjectName = activeProj?.name,
+                        endlessMode = item.endlessMode,
+                        onIterationCheckpoint = { iter, summary ->
+                            val latest = chatDao.getQueuedPrompt(item.id) ?: item
+                            chatDao.upsertQueuedPrompt(
+                                latest.copy(
+                                    status = if (container.agentOrchestrator.isEmergencyStopped.value) "PAUSED" else "RUNNING",
+                                    currentIteration = iter,
+                                    lastStepSummary = summary.take(240),
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            )
+                            BackgroundEngineMonitor.update {
+                                it.copy(workerStatus = "24/7 Run · ${item.title} (Step $iter)")
+                            }
+                        },
+                        onProgress = { progress ->
+                            BackgroundEngineMonitor.update {
+                                it.copy(
+                                    workerStatus = progress.statusLabel.ifBlank { "Running ${item.title}" },
+                                    queuedPromptsCount = pendingPrompts.size
+                                )
+                            }
+                        },
+                        onStreamingDelta = {}
+                    )
+                }.onFailure { loopErr = it.message ?: it.javaClass.simpleName }
+
+                val latestAfter = chatDao.getQueuedPrompt(item.id) ?: item
+                val finalStatus = when {
+                    loopErr != null -> "FAILED"
+                    container.agentOrchestrator.isEmergencyStopped.value -> "PAUSED"
+                    else -> "COMPLETED"
+                }
+                chatDao.upsertQueuedPrompt(
+                    latestAfter.copy(
+                        status = finalStatus,
+                        error = loopErr,
+                        lastStepSummary = if (finalStatus == "COMPLETED") "Completed autonomously at step ${latestAfter.currentIteration}" else latestAfter.lastStepSummary,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                if (finalStatus == "COMPLETED") completedQueueCount++
+            }
+
+            if (completedQueueCount > 0) {
+                container.database.memoryAndTelemetryDao().insertNotification(
+                    NotificationEntity(
+                        id = UUID.randomUUID().toString(),
+                        category = "AGENT",
+                        title = "24/7 Autonomous Run Finished",
+                        message = "Completed $completedQueueCount queued development task(s) in background.",
+                        requiresAction = false
+                    )
+                )
+            }
+
+            container.database.memoryAndTelemetryDao().insertLog(
+                ExecutionLogEntity(
+                    id = UUID.randomUUID().toString(),
+                    level = "INFO",
+                    sourceModule = "background-worker",
+                    message = "WorkManager processed queue: $resumed agent task(s), $completedQueueCount/${pendingPrompts.size} prompt task(s)."
+                )
             )
-        )
-        BackgroundEngineMonitor.update { it.copy(workerStatus = "Last batch dispatched $resumed task(s)") }
-        return Result.success()
+            val remaining = chatDao.getPendingQueuedPromptsOnce().size
+            BackgroundEngineMonitor.update {
+                it.copy(
+                    workerStatus = "Idle ($completedQueueCount completed)",
+                    queuedPromptsCount = remaining
+                )
+            }
+            return Result.success()
+        } finally {
+            WakeLockHelper.releaseQuietly(wakeLock)
+        }
     }
 
     companion object {
-        fun enqueueQueuedRecovery(context: Context, requireNetwork: Boolean = false) {
+        fun enqueueQueuedRecovery(
+            context: Context,
+            requireNetwork: Boolean = false,
+            requireBatteryNotLow: Boolean = false
+        ) {
             runCatching {
                 val appCtx = context.applicationContext
                 if (!WorkManager.isInitialized()) {
                     WorkManager.initialize(appCtx, androidx.work.Configuration.Builder().build())
                 }
                 val constraints = Constraints.Builder()
-                    .setRequiresBatteryNotLow(true)
                     .apply {
+                        if (requireBatteryNotLow) setRequiresBatteryNotLow(true)
                         if (requireNetwork) setRequiredNetworkType(NetworkType.CONNECTED)
                     }
                     .build()
@@ -370,7 +667,7 @@ class AgentBackgroundWorker(
                     ExistingWorkPolicy.KEEP,
                     req
                 )
-                BackgroundEngineMonitor.update { it.copy(workerStatus = "Queued in WorkManager") }
+                BackgroundEngineMonitor.update { it.copy(workerStatus = "Queued in 24/7 WorkManager") }
             }
         }
     }
@@ -403,14 +700,16 @@ class WorkflowScheduleWorker(
     }
 
     companion object {
-        fun ensurePeriodicSchedule(context: Context) {
+        fun ensurePeriodicSchedule(context: Context, requireBatteryNotLow: Boolean = false) {
             runCatching {
                 val appCtx = context.applicationContext
                 if (!WorkManager.isInitialized()) {
                     WorkManager.initialize(appCtx, androidx.work.Configuration.Builder().build())
                 }
                 val constraints = Constraints.Builder()
-                    .setRequiresBatteryNotLow(true)
+                    .apply {
+                        if (requireBatteryNotLow) setRequiresBatteryNotLow(true)
+                    }
                     .build()
                 val req = PeriodicWorkRequestBuilder<WorkflowScheduleWorker>(15, TimeUnit.MINUTES)
                     .setConstraints(constraints)
@@ -429,10 +728,30 @@ class WorkflowScheduleWorker(
 class BootRecoveryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+        val supported = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            Intent.ACTION_MY_PACKAGE_REPLACED
+        )
+        if (action !in supported) return
+
+        val um = context.getSystemService(Context.USER_SERVICE) as? UserManager
+        val isUnlocked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            um?.isUserUnlocked ?: true
+        } else {
+            true
+        }
+        if (!isUnlocked) {
+            // Credential-encrypted storage (Room + WorkManager DB) is unavailable until unlock;
+            // BOOT_COMPLETED will trigger recovery immediately after the user unlocks.
+            return
+        }
+
+        runCatching {
             NotificationChannels.ensureCreated(context)
             TaskRecoveryWorker.enqueueRecoveryCheck(context)
-            WorkflowScheduleWorker.ensurePeriodicSchedule(context)
+            WorkflowScheduleWorker.ensurePeriodicSchedule(context, requireBatteryNotLow = false)
         }
     }
 }

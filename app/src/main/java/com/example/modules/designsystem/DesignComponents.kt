@@ -335,3 +335,171 @@ fun DangerConfirmationDialog(
         }
     )
 }
+
+@Composable
+fun LiveAIStudioConsoleCard(
+    stageLabel: String,
+    activeModelName: String,
+    currentIteration: Int,
+    maxIterations: Int,
+    endlessMode: Boolean,
+    waveNumber: Int,
+    startedAtMs: Long,
+    tokensUsed: Int,
+    touchedFilesCount: Int,
+    thoughtPreview: String,
+    recentFiles: List<String>,
+    onOpenFile: (String) -> Unit,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val stages = listOf("PLAN", "READ", "CODE", "TEST", "VERIFY")
+    val activeIdx = stages.indexOfFirst { stageLabel.contains(it, ignoreCase = true) }.let {
+        if (it >= 0) it else 2
+    }
+    val elapsedSec = if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
+    val elapsedStr = "%02d:%02d".format(elapsedSec / 60L, elapsedSec % 60L)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, EmeraldPrimary.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPill(
+                    label = if (endlessMode) "∞ ENDLESS · W$waveNumber" else "STEP $currentIteration/$maxIterations",
+                    color = EmeraldPrimary,
+                    showDot = true
+                )
+                if (activeModelName.isNotBlank()) {
+                    StatusPill(label = activeModelName, color = CyanAccent, showDot = false)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = elapsedStr,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TextButton(
+                    onClick = onStop,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("live_console_stop_button")
+                ) {
+                    Text("STOP", style = MaterialTheme.typography.labelSmall, color = CoralError)
+                }
+            }
+        }
+
+        // 5-Stage IDE Execution Pipeline
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            stages.forEachIndexed { idx, name ->
+                val isDone = idx < activeIdx
+                val isCurrent = idx == activeIdx
+                val chipColor = when {
+                    isCurrent -> EmeraldPrimary
+                    isDone -> CyanAccent
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(chipColor.copy(alpha = if (isCurrent) 0.22f else 0.08f))
+                        .border(1.dp, chipColor.copy(alpha = if (isCurrent) 0.8f else 0.25f), RoundedCornerShape(4.dp))
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMono,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 10.sp
+                        ),
+                        color = chipColor,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        if (thoughtPreview.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+                    .padding(8.dp)
+            ) {
+                Text(
+                    text = thoughtPreview.trim().takeLast(320),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, lineHeight = 15.sp),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 5,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (recentFiles.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                recentFiles.takeLast(6).forEach { filePath ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(CyanAccent.copy(alpha = 0.12f))
+                            .border(1.dp, CyanAccent.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
+                            .clickable { onOpenFile(filePath) }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Outlined.Code, contentDescription = null, modifier = Modifier.size(12.dp), tint = CyanAccent)
+                        Text(
+                            text = filePath.substringAfterLast('/'),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                            color = CyanAccent,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Step #$currentIteration · $touchedFilesCount file(s) written",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "$tokensUsed tokens",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                color = EmeraldPrimary
+            )
+        }
+    }
+}
+

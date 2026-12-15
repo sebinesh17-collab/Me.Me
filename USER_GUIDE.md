@@ -8,35 +8,23 @@
 
 ## Core Platform Capabilities
 
-### 1. Chat-to-Project Development Engine & Approval Gates
-- Configure one or more AI providers in **Settings -> Add Provider** (OpenAI, Anthropic Claude, Google Gemini, NVIDIA NIM, OpenRouter, or any Custom OpenAI-compatible URL). API keys are encrypted locally using Android Keystore AES-GCM.
-- **Model Router & Automatic Failover:** DevOS automatically routes requests by chat mode and falls back through enabled secondary providers/models on HTTP errors, timeouts, or rate limits.
-- **11-Stage Autonomous Agent Mode:** Enable **Agent Mode** in Chat to plan tasks, inspect existing files and Project Memory, create folders/files, patch source code, create automatic pre-delete backups, commit to workspace Git, index architecture memory, and package verification bundles.
-- **Owner Approval Gates & Live Controls:** Risky operations (`delete_file`, `run_terminal`, `git_commit`, `cloud_exec`, `cloud_build`) pause and prompt for explicit owner **Approve** or **Deny** directly in Chat. Quick chips let you **Pause**, **Resume**, or **Cloud Sync** anytime.
+### 1. Live Provider API Model Discovery & Selection
+- Add your OpenAI, Anthropic Claude, Google Gemini, NVIDIA NIM, OpenRouter, or Custom OpenAI-compatible key in **Settings -> Add Provider**.
+- DevOS automatically calls each provider's live `/models` API on Save/Test (and on demand via **Sync Models** or **Fetch API** in the searchable Chat Model Picker) to populate available chat/coding models with tier, context window, and capability metadata.
 
-### 2. Multi-Agent Orchestration & Centralized Execution API
-- Includes **Main Agent** (orchestrator) plus **17 specialized Sub-Agents** (Research, Software Architect, Coding, Frontend, Backend, Android Development, Database, API Integration, Testing, Debugging, Security Review, Documentation, Performance Optimization, Build, Deployment, Code Review, Project Management) and 7 built-in utility agents (25 built-in agents total).
-- Supports creating custom agents, tool permission policies, agent priority, task delegation (`delegate_subagent`), `Sequential` or RAM-bounded `Limited Parallel` teams, duplicate-task guards, time budgets, and automatic error-diagnosis retry (`Retry` on failed tasks).
+### 2. Chat-to-Project Development Engine & Endless Loop (∞)
+- **Endless Autonomous Loop (`∞ Endless`):** Runs continuously with automatic rolling context compaction (saving wave checkpoints to SQLite Memory) until 100% of multi-file platform work, diagnostics, git commit, and verification complete or the owner presses **Stop**.
+- **Full Workspace Read & Write:** AI tools support paginated full-directory listing (`list_files`), full file slicing (`read_file`), multi-file batch reads (`read_files_batch`), atomic multi-file writes (`batch_write_files`), patches (`patch_file`), and verification (`run_diagnostics`, `build_and_verify_app`).
+- **Google AI Studio-Style Live Console:** Watch real-time `PLAN -> READ -> CODE -> TEST -> VERIFY` stages, streaming thought output, elapsed timer, and clickable modified file pills directly in Chat.
+- **Research Upload & 24/7 Queue:** Tap **Research** to upload spec files directly into `research/` in the active workspace, and open **24/7 Queue** to queue prompts for continuous background execution.
 
-### 3. Continuous Background Execution Engine
-- `AgentExecutionService` runs a `dataSync` Foreground Service with `START_REDELIVER_INTENT`, live notification progress, active queue polling, and `onTrimMemory` protection.
-- `AgentBackgroundWorker` and `WorkflowScheduleWorker` use `WorkManager` to persist retries, process queued/interrupted agent tasks, and execute scheduled workflows.
-- `BootRecoveryReceiver` inspects unfinished tasks on device reboot and schedules safe WorkManager recovery cleanly within Android 14+/15+ background restrictions.
+### 3. 24/7 Background Execution, 1% Battery Override & Reboot Recovery
+- **1% Battery Persistence Override (enabled by default in Settings):** Removes WorkManager low-battery deferral and allows autonomous agents/workers to keep running down to 1% battery (subject to device thermal `CRITICAL` safety and Android OS battery optimization settings). Use **Settings -> Open Android Battery Settings** to whitelist DevOS from aggressive OEM battery savers.
+- **Auto-Recovery After Reboot/Restart:** `BootRecoveryReceiver` listens for `BOOT_COMPLETED`, `LOCKED_BOOT_COMPLETED`, `QUICKBOOT_POWERON`, and `MY_PACKAGE_REPLACED` and schedules `TaskRecoveryWorker` + `AgentBackgroundWorker` via `WorkManager` with timeout-bounded `PARTIAL_WAKE_LOCK` to automatically resume unfinished agent tasks and 24/7 queued coding prompts.
 
-### 4. Cloud Coding Workspace (`DevTools -> Cloud`)
-- Connect an external cloud runner or remote container over **HTTPS** (or `http://localhost` / `127.0.0.1` / `10.0.2.2` for local dev). Auth tokens and environment variables are encrypted with Android Keystore.
-- Expected Cloud Runner REST API contract:
-  - `GET /api/health`
-  - `POST /api/workspaces/{id}/files/sync` & `GET /api/workspaces/{id}/files`
-  - `POST /api/workspaces/{id}/exec`
-  - `POST /api/workspaces/{id}/build`
-  - `POST /api/workspaces/{id}/test`
-  - `POST /api/workspaces/{id}/git`
-  - `GET /api/workspaces/{id}/logs`
+### 4. Multi-Agent Orchestration & Visual Workflows
+- Includes **Main Agent** (orchestrator) plus **17 specialized Sub-Agents** and 7 utility agents (25 built-in agents total), delegation (`delegate_subagent`), sequential & limited-parallel teams, and 25-node visual DAG workflows.
 
-### 5. Advanced Workflow Engine & Project Memory Index
-- **Workflows:** Visual node graph supporting `CONDITIONAL` branching, RAM-bounded limited-parallel fan-out, `RETRY` nodes, `APPROVAL` pause/resume gates, local `FILE_INPUT`/`FILE_OUTPUT`/`SHELL_COMMAND`, `SUBAGENT` delegation, `Duplicate`, 60-minute `WorkManager` scheduling, and JSON Import/Export.
-- **Project Memory Auto-Indexing:** Automatically scans workspace languages, frameworks, dependencies, build configs, static bugs, and completion percentage (`Projects -> Re-Index`).
-
-### 6. Real-Time Monitoring Dashboard (`Owner Control Center`)
-- Tap the status pill in the top bar anytime to monitor active vs. idle agents, queued/running/paused/failed/completed task counts, background service & WorkManager health (with **Run Queue** trigger), CPU load estimate, network transport, RAM, JVM heap, battery, thermal state, cloud workspace connection status, API token/cost usage, and inline **Retry** / **Approve** task controls.
+### 5. Cloud Coding Workspace & Owner Control Center
+- Connect HTTPS/local containers under **DevTools -> Cloud** for remote `./gradlew assembleDebug` / test runs.
+- Tap the topbar telemetry pill anytime to inspect active agents, 24/7 queue status, battery, RAM, thermal state, API cost/tokens, and task controls.

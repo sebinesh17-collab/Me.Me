@@ -105,10 +105,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.outlined.AllInclusive
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.QueuePlayNext
+import androidx.compose.material.icons.outlined.Sync
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.MessageEntity
 import com.example.modules.designsystem.CompactHeaderBar
 import com.example.modules.designsystem.EmptyWorkstationState
+import com.example.modules.designsystem.LiveAIStudioConsoleCard
 import com.example.modules.designsystem.MonoCodeBlock
 import com.example.modules.designsystem.StatusPill
 import com.example.modules.modelrouter.ChatMode
@@ -140,7 +146,8 @@ fun ChatScreen(
 
     var messageInput by remember { mutableStateOf("") }
     var showModeMenu by remember { mutableStateOf(false) }
-    var showModelMenu by remember { mutableStateOf(false) }
+    var showModelPickerDialog by remember { mutableStateOf(false) }
+    var showQueueDialog by remember { mutableStateOf(false) }
     var showProjectMenu by remember { mutableStateOf(false) }
     var showSystemPromptDialog by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
@@ -168,6 +175,13 @@ fun ChatScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let { viewModel.attachFromUri(context.contentResolver, it) }
+    }
+
+    // SAF Research/Spec Upload directly into Project Workspace
+    val researchPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let { viewModel.uploadResearchFileToWorkspace(context.contentResolver, it) }
     }
 
     // SAF Chat Export
@@ -264,40 +278,17 @@ fun ChatScreen(
                         }
                     }
 
-                    // Model selector
-                    Box {
-                        TextButton(
-                            onClick = { showModelMenu = true },
-                            modifier = Modifier.testTag("chat_model_button")
-                        ) {
-                            Text("Model", style = MaterialTheme.typography.labelMedium, color = CyanAccent)
-                        }
-                        DropdownMenu(expanded = showModelMenu, onDismissRequest = { showModelMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Auto Router (Recommended)") },
-                                onClick = {
-                                    activeConv?.let { viewModel.setConversationModel(it, null, null) }
-                                    showModelMenu = false
-                                }
-                            )
-                            state.models.forEach { model ->
-                                DropdownMenuItem(
-                                    text = { Text("${model.displayName} (${model.tier})") },
-                                    onClick = {
-                                        activeConv?.let { viewModel.setConversationModel(it, model.providerId, model.id) }
-                                        showModelMenu = false
-                                    }
-                                )
-                            }
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text("Configure Providers & Keys...") },
-                                onClick = {
-                                    showModelMenu = false
-                                    onOpenProviders()
-                                }
-                            )
-                        }
+                    // Searchable API Model Selector
+                    TextButton(
+                        onClick = { showModelPickerDialog = true },
+                        modifier = Modifier.testTag("chat_model_button")
+                    ) {
+                        Text(
+                            text = selectedModelName.take(14),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CyanAccent,
+                            maxLines = 1
+                        )
                     }
 
                     IconButton(
@@ -319,8 +310,29 @@ fun ChatScreen(
                 }
             )
 
-            // Tool Activity / Multi-Step Agent Loop progress strip
-            AnimatedVisibility(visible = state.agentProgress.isRunning || state.toolActivityLabel != null || state.lastRoutingDecision != null) {
+            // Google AI Studio-Style Live Execution Inspector Console
+            AnimatedVisibility(visible = state.agentProgress.isRunning) {
+                Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    LiveAIStudioConsoleCard(
+                        stageLabel = state.agentProgress.stageLabel,
+                        activeModelName = state.agentProgress.activeModelName.ifBlank { selectedModelName },
+                        currentIteration = state.agentProgress.currentIteration,
+                        maxIterations = state.agentProgress.maxIterations,
+                        endlessMode = state.agentProgress.endlessMode,
+                        waveNumber = state.agentProgress.waveNumber,
+                        startedAtMs = state.agentProgress.startedAtMs,
+                        tokensUsed = state.agentProgress.tokensUsed,
+                        touchedFilesCount = state.agentProgress.touchedFilesCount,
+                        thoughtPreview = state.agentProgress.currentThoughtPreview.ifBlank { state.streamingBuffer },
+                        recentFiles = state.agentProgress.recentFileEvents,
+                        onOpenFile = { path -> onOpenProjectFile(state.activeProjectId, path) },
+                        onStop = viewModel::stopGeneration
+                    )
+                }
+            }
+
+            // Tool Activity / Routing pill strip
+            AnimatedVisibility(visible = !state.agentProgress.isRunning && (state.toolActivityLabel != null || state.lastRoutingDecision != null)) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -334,35 +346,17 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         state.toolActivityLabel?.let {
-                            StatusPill(label = it, color = if (state.agentProgress.isRunning) CyanAccent else EmeraldPrimary)
+                            StatusPill(label = it, color = EmeraldPrimary)
                         }
-                        if (state.agentProgress.isRunning) {
+                        state.lastRoutingDecision?.let { decision ->
                             Text(
-                                text = "${state.agentProgress.touchedFilesCount} files · ${state.agentProgress.createdAgentsCount} agents · ${state.agentProgress.createdWorkflowsCount} wf",
+                                text = decision.reason,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = EmeraldPrimary
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        } else {
-                            state.lastRoutingDecision?.let { decision ->
-                                Text(
-                                    text = decision.reason,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
                         }
-                    }
-                    if (state.agentProgress.isRunning && state.agentProgress.maxIterations > 0) {
-                        LinearProgressIndicator(
-                            progress = {
-                                (state.agentProgress.currentIteration.toFloat() / state.agentProgress.maxIterations.toFloat()).coerceIn(0.05f, 1f)
-                            },
-                            modifier = Modifier.fillMaxWidth().height(2.dp),
-                            color = EmeraldPrimary,
-                            trackColor = MaterialTheme.colorScheme.outline
-                        )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                 }
@@ -531,8 +525,8 @@ fun ChatScreen(
                 }
             }
 
-            // Pending Attachments strip
-            if (state.pendingAttachments.isNotEmpty()) {
+            // Pending Attachments & Research Specs strip
+            if (state.pendingAttachments.isNotEmpty() || state.pendingResearchPaths.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -540,6 +534,9 @@ fun ChatScreen(
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    state.pendingResearchPaths.forEach { resPath ->
+                        StatusPill("Spec: ${resPath.substringAfterLast('/')}", EmeraldPrimary, showDot = false)
+                    }
                     state.pendingAttachments.forEach { att ->
                         AssistChip(
                             onClick = { viewModel.removePendingAttachment(att.id) },
@@ -574,12 +571,34 @@ fun ChatScreen(
                             modifier = Modifier.testTag("chat_agent_mode_toggle")
                         )
                         if (state.agentModeEnabled) {
-                            AssistChip(
-                                onClick = viewModel::cycleMaxAgentSteps,
-                                label = { Text("${state.maxAgentSteps} steps", style = MaterialTheme.typography.labelSmall) },
-                                modifier = Modifier.testTag("chat_agent_steps_button")
+                            FilterChip(
+                                selected = state.endlessMode,
+                                onClick = viewModel::toggleEndlessMode,
+                                label = { Text(if (state.endlessMode) "∞ Endless" else "Finite", style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = { Icon(Icons.Outlined.AllInclusive, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                modifier = Modifier.testTag("chat_endless_toggle")
                             )
+                            if (!state.endlessMode) {
+                                AssistChip(
+                                    onClick = viewModel::cycleMaxAgentSteps,
+                                    label = { Text("${state.maxAgentSteps} steps", style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.testTag("chat_agent_steps_button")
+                                )
+                            }
                         }
+                        AssistChip(
+                            onClick = { researchPicker.launch(arrayOf("text/*", "application/pdf", "application/json", "*/*")) },
+                            label = { Text("Research", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = { Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(14.dp), tint = CyanAccent) },
+                            modifier = Modifier.testTag("chat_upload_research_button")
+                        )
+                        val activeQueueCount = state.queuedPrompts.count { it.status in listOf("QUEUED", "RUNNING", "PAUSED") }
+                        AssistChip(
+                            onClick = { showQueueDialog = true },
+                            label = { Text("24/7 Queue ($activeQueueCount)", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = { Icon(Icons.Outlined.QueuePlayNext, contentDescription = null, modifier = Modifier.size(14.dp), tint = EmeraldPrimary) },
+                            modifier = Modifier.testTag("chat_queue_button")
+                        )
                         Box {
                             val activeProj = state.projects.firstOrNull { it.id == state.activeProjectId }
                             AssistChip(
@@ -798,6 +817,210 @@ fun ChatScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showSystemPromptDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // Searchable Live Provider API Model Picker Dialog
+    if (showModelPickerDialog) {
+        val activeConv = state.activeConversation
+        var searchModelQuery by remember { mutableStateOf("") }
+        val providersById = remember(state.providers) { state.providers.associateBy { it.id } }
+        val filteredModels = remember(state.models, searchModelQuery, providersById) {
+            state.models.filter { m ->
+                val pName = providersById[m.providerId]?.name.orEmpty()
+                searchModelQuery.isBlank() ||
+                    m.displayName.contains(searchModelQuery, ignoreCase = true) ||
+                    m.modelIdentifier.contains(searchModelQuery, ignoreCase = true) ||
+                    m.tier.contains(searchModelQuery, ignoreCase = true) ||
+                    pName.contains(searchModelQuery, ignoreCase = true)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showModelPickerDialog = false },
+            modifier = Modifier.testTag("chat_model_picker_dialog"),
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Select Model (${state.models.size})", style = MaterialTheme.typography.titleMedium)
+                    TextButton(
+                        onClick = viewModel::syncAllEnabledProviderModels,
+                        enabled = state.isSyncingModels == null,
+                        modifier = Modifier.testTag("chat_sync_models_button")
+                    ) {
+                        Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (state.isSyncingModels != null) "Syncing..." else "Fetch API")
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = searchModelQuery,
+                        onValueChange = { searchModelQuery = it },
+                        placeholder = { Text("Search provider models...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("chat_model_search_input")
+                    )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        item("auto_router") {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (activeConv?.selectedModelId == null) EmeraldPrimary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, if (activeConv?.selectedModelId == null) EmeraldPrimary else MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        activeConv?.let { viewModel.setConversationModel(it, null, null) }
+                                        showModelPickerDialog = false
+                                    }
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text("Auto Router (Smart Failover)", style = MaterialTheme.typography.titleSmall, color = EmeraldPrimary)
+                                    Text("Routes automatically by task complexity & provider health", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                        items(filteredModels, key = { it.id }) { model ->
+                            val prov = providersById[model.providerId]
+                            val selected = activeConv?.selectedModelId == model.id
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (selected) CyanAccent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, if (selected) CyanAccent else MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        activeConv?.let { viewModel.setConversationModel(it, model.providerId, model.id) }
+                                        showModelPickerDialog = false
+                                    }
+                                    .testTag("model_option_${model.modelIdentifier}")
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(model.displayName, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        StatusPill(model.tier, CyanAccent, showDot = false)
+                                    }
+                                    Text(
+                                        text = "${prov?.name ?: "Provider"} · ${model.contextWindow / 1000}k ctx" +
+                                            (if (model.supportsTools) " · Tools" else "") +
+                                            (if (model.supportsVision) " · Vision" else ""),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showModelPickerDialog = false
+                    onOpenProviders()
+                }) { Text("Providers & Keys") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showModelPickerDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    // 24/7 Autonomous Prompt Queue & Research Specs Dialog
+    if (showQueueDialog) {
+        var queueTitle by remember { mutableStateOf("") }
+        var queuePromptDraft by remember(messageInput) { mutableStateOf(messageInput) }
+        AlertDialog(
+            onDismissRequest = { showQueueDialog = false },
+            modifier = Modifier.testTag("chat_queue_dialog"),
+            title = { Text("24/7 Background Coding Queue (${state.queuedPrompts.size})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Queued prompts + attached research specs execute continuously via Foreground Service & WorkManager down to 1% battery and auto-resume after device reboot.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = queueTitle,
+                        onValueChange = { queueTitle = it },
+                        label = { Text("Task Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("queue_title_input")
+                    )
+                    OutlinedTextField(
+                        value = queuePromptDraft,
+                        onValueChange = { queuePromptDraft = it },
+                        label = { Text("Autonomous Coding Prompt") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth().testTag("queue_prompt_input")
+                    )
+                    Button(
+                        onClick = {
+                            viewModel.enqueueResearchPrompt(
+                                title = queueTitle,
+                                promptText = queuePromptDraft,
+                                endless = state.endlessMode,
+                                runNow = true
+                            )
+                            queueTitle = ""
+                            queuePromptDraft = ""
+                            messageInput = ""
+                        },
+                        enabled = queuePromptDraft.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().testTag("chat_enqueue_prompt_button")
+                    ) {
+                        Text("Enqueue & Start 24/7 (∞ = ${state.endlessMode})")
+                    }
+                    HorizontalDivider()
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(state.queuedPrompts, key = { it.id }) { q ->
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(q.title, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        StatusPill(q.status, if (q.status == "COMPLETED") EmeraldPrimary else if (q.status == "FAILED") CoralError else CyanAccent, showDot = q.status == "RUNNING")
+                                    }
+                                    if (q.lastStepSummary.isNotBlank()) {
+                                        Text("Step ${q.currentIteration}: ${q.lastStepSummary}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                                    }
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        TextButton(onClick = { viewModel.deleteQueuedPrompt(q.id) }) {
+                                            Text("Remove", color = CoralError, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.runQueueNow()
+                        showQueueDialog = false
+                    },
+                    modifier = Modifier.testTag("chat_run_queue_button")
+                ) { Text("Run Pending Now") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQueueDialog = false }) { Text("Close") }
             }
         )
     }
@@ -1094,7 +1317,7 @@ private fun ToolStepExecutionCard(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (!trace.filePath.isNullOrBlank() && trace.toolName in listOf("write_file", "patch_file", "read_file")) {
+                                    if (!trace.filePath.isNullOrBlank() && trace.toolName in listOf("write_file", "batch_write_files", "patch_file", "read_file", "read_files_batch")) {
                                         AssistChip(
                                             onClick = { onOpenFile(trace.projectId, trace.filePath) },
                                             label = { Text("Open ${trace.filePath}", style = MaterialTheme.typography.labelSmall) },

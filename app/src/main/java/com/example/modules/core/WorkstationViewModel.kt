@@ -1,6 +1,9 @@
 package com.example.modules.core
 
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -32,6 +35,7 @@ import com.example.modules.core.database.PluginPermissionEntity
 import com.example.modules.core.database.ProjectEntity
 import com.example.modules.core.database.ProjectFileEntity
 import com.example.modules.core.database.ProjectMemoryProfileEntity
+import com.example.modules.core.database.QueuedPromptEntity
 import com.example.modules.core.database.SkillEntity
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.core.database.WorkflowEntity
@@ -139,6 +143,10 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
         container.database.cloudDao().observeWorkflowSchedules()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val queuedPrompts: StateFlow<List<QueuedPromptEntity>> =
+        container.database.chatDao().observeQueuedPrompts()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val backgroundEngineStatus: StateFlow<BackgroundEngineStatus> = BackgroundEngineMonitor.status
 
     val resourceState: StateFlow<DeviceResourceState> = container.resourcePolicyEngine.state
@@ -204,6 +212,8 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
     val storageBreakdown: StateFlow<StorageBreakdown?> = _storageBreakdown.asStateFlow()
     private val _providerTestResult = MutableStateFlow<Pair<String, ConnectionTestResult>?>(null)
     val providerTestResult: StateFlow<Pair<String, ConnectionTestResult>?> = _providerTestResult.asStateFlow()
+    private val _isSyncingModels = MutableStateFlow<String?>(null)
+    val isSyncingModels: StateFlow<String?> = _isSyncingModels.asStateFlow()
     private val _mcpToolOutput = MutableStateFlow<String?>(null)
     val mcpToolOutput: StateFlow<String?> = _mcpToolOutput.asStateFlow()
     private val _cloudTerminalOutput = MutableStateFlow("Cloud Workspace ready. Configure an HTTPS or local Docker/DevOS runner URL.\n")
@@ -345,7 +355,30 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
             }
             container.database.aiProviderDao().deleteModelsForProvider(id)
             container.database.aiProviderDao().upsertModels(defaults)
-            _toastMessage.value = "Saved ${provider.name} (API key encrypted in Keystore)"
+            _toastMessage.value = "Saved ${provider.name} · Syncing live models..."
+            syncProviderModelsInternal(provider)
+        }
+    }
+
+    fun syncProviderModels(provider: AIProviderEntity) {
+        viewModelScope.launch {
+            syncProviderModelsInternal(provider)
+        }
+    }
+
+    private suspend fun syncProviderModelsInternal(provider: AIProviderEntity) {
+        _isSyncingModels.value = provider.id
+        val fetched = container.aiProviderClient.fetchAvailableModels(provider)
+        _isSyncingModels.value = null
+        fetched.onSuccess { list ->
+            val existingCustom = container.database.aiProviderDao().getModelsOnce()
+                .filter { it.providerId == provider.id && it.id.contains("_custom_") }
+            val merged = (existingCustom + list).distinctBy { it.modelIdentifier }
+            container.database.aiProviderDao().deleteModelsForProvider(provider.id)
+            container.database.aiProviderDao().upsertModels(merged)
+            _toastMessage.value = "Synced ${list.size} model(s) from ${provider.name} API"
+        }.onFailure { err ->
+            _toastMessage.value = "Model list fetch skipped (${provider.name}): ${err.message}"
         }
     }
 
@@ -353,12 +386,14 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             val res = container.aiProviderClient.testConnection(provider)
             _providerTestResult.value = provider.id to res
-            container.database.aiProviderDao().upsert(
-                provider.copy(
-                    lastTestedAt = System.currentTimeMillis(),
-                    lastError = if (res.success) null else res.message
-                )
+            val updated = provider.copy(
+                lastTestedAt = System.currentTimeMillis(),
+                lastError = if (res.success) null else res.message
             )
+            container.database.aiProviderDao().upsert(updated)
+            if (res.success) {
+                syncProviderModelsInternal(updated)
+            }
         }
     }
 
@@ -373,6 +408,18 @@ class WorkstationViewModel(val container: AppContainer) : ViewModel() {
             container.database.aiProviderDao().deleteModelsForProvider(id)
             container.database.aiProviderDao().deleteById(id)
         }
+    }
+
+    fun openBatteryOptimizationSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure { runCatching { context.startActivity(fallback) } }
     }
 
     // --- Agents & Teams ---

@@ -137,6 +137,134 @@ class AIProviderClient(
         }
     }
 
+    suspend fun fetchAvailableModels(provider: AIProviderEntity): Result<List<AIModelEntity>> = withContext(Dispatchers.IO) {
+        val apiKey = cryptoManager.decrypt(provider.encryptedApiKey)
+        if (apiKey.isBlank() && provider.providerType != ProviderType.CUSTOM.name) {
+            return@withContext Result.failure(IllegalStateException("API key is missing for ${provider.name}."))
+        }
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val client = baseHttpClient.newBuilder()
+            .connectTimeout(provider.timeoutSeconds.toLong().coerceIn(5, 120), TimeUnit.SECONDS)
+            .readTimeout(provider.timeoutSeconds.toLong().coerceIn(5, 120), TimeUnit.SECONDS)
+            .build()
+
+        runCatching {
+            val request = when (provider.providerType) {
+                ProviderType.GEMINI.name -> {
+                    Request.Builder()
+                        .url("$cleanBase/models?key=$apiKey&pageSize=100")
+                        .get()
+                        .build()
+                }
+                ProviderType.ANTHROPIC.name -> {
+                    Request.Builder()
+                        .url("$cleanBase/models")
+                        .header("x-api-key", apiKey)
+                        .header("anthropic-version", "2023-06-01")
+                        .get()
+                        .build()
+                }
+                else -> {
+                    val builder = Request.Builder().url("$cleanBase/models").get()
+                    if (apiKey.isNotBlank()) builder.header("Authorization", "Bearer $apiKey")
+                    builder.build()
+                }
+            }
+            client.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    error("HTTP ${response.code}: ${raw.take(200)}")
+                }
+                val parsed = parseModelsPayload(provider.id, provider.providerType, raw)
+                if (parsed.isEmpty()) error("Provider returned 0 compatible chat models.")
+                parsed
+            }
+        }
+    }
+
+    fun parseModelsPayload(providerId: String, providerType: String, rawJson: String): List<AIModelEntity> {
+        val obj = JSONObject(rawJson)
+        val out = mutableListOf<AIModelEntity>()
+        if (providerType == ProviderType.GEMINI.name) {
+            val arr = obj.optJSONArray("models") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val methods = item.optJSONArray("supportedGenerationMethods")
+                val supportsGen = if (methods == null || methods.length() == 0) true else {
+                    (0 until methods.length()).any { methods.optString(it) == "generateContent" }
+                }
+                if (!supportsGen) continue
+                val fullName = item.optString("name").removePrefix("models/").trim()
+                if (fullName.isBlank() || fullName.contains("embedding", true)) continue
+                val display = item.optString("displayName").ifBlank { fullName }
+                val ctx = item.optInt("inputTokenLimit", 128000).coerceAtLeast(4096)
+                val maxOut = item.optInt("outputTokenLimit", 8192).coerceAtLeast(1024)
+                val lower = fullName.lowercase()
+                val tier = when {
+                    lower.contains("pro") || lower.contains("thinking") -> "REASONING"
+                    lower.contains("flash-lite") || lower.contains("8b") -> "FAST"
+                    else -> "CODING"
+                }
+                out.add(
+                    AIModelEntity(
+                        id = "${providerId}_${sanitizeModelId(fullName)}",
+                        providerId = providerId,
+                        modelIdentifier = fullName,
+                        displayName = display,
+                        contextWindow = ctx,
+                        maxOutputTokens = maxOut,
+                        supportsVision = true,
+                        supportsTools = true,
+                        supportsStreaming = true,
+                        tier = tier,
+                        isEnabled = true
+                    )
+                )
+            }
+        } else {
+            val arr = obj.optJSONArray("data") ?: obj.optJSONArray("models") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id").ifBlank { item.optString("name") }.trim()
+                if (id.isBlank()) continue
+                val lower = id.lowercase()
+                if (lower.contains("embed") || lower.contains("whisper") || lower.contains("tts") || lower.contains("dall-e") || lower.contains("moderation")) {
+                    continue
+                }
+                val display = item.optString("display_name")
+                    .ifBlank { item.optString("name") }
+                    .ifBlank { id }
+                val ctx = item.optInt("context_length", 128000).coerceAtLeast(4096)
+                val tier = when {
+                    lower.contains("r1") || lower.contains("reason") || lower.contains("thinking") || lower.contains("opus") || lower.contains("o1") || lower.contains("o3") || lower.contains("o4") -> "REASONING"
+                    lower.contains("coder") || lower.contains("codex") || lower.contains("sonnet") -> "CODING"
+                    lower.contains("mini") || lower.contains("haiku") || lower.contains("flash") || lower.contains("nano") -> "FAST"
+                    else -> "BALANCED"
+                }
+                val vision = lower.contains("4o") || lower.contains("vision") || lower.contains("claude-3") || lower.contains("claude-4") || lower.contains("gemini") || lower.contains("vl")
+                out.add(
+                    AIModelEntity(
+                        id = "${providerId}_${sanitizeModelId(id)}",
+                        providerId = providerId,
+                        modelIdentifier = id,
+                        displayName = display,
+                        contextWindow = ctx,
+                        maxOutputTokens = 8192,
+                        supportsVision = vision,
+                        supportsTools = true,
+                        supportsStreaming = true,
+                        tier = tier,
+                        isEnabled = true
+                    )
+                )
+            }
+        }
+        return out.distinctBy { it.modelIdentifier }.sortedBy { it.displayName.lowercase() }
+    }
+
+    private fun sanitizeModelId(raw: String): String =
+        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(72)
+
     fun streamCompletion(
         provider: AIProviderEntity,
         model: AIModelEntity,

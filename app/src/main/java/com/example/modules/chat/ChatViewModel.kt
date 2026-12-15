@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.modules.aiprovider.AIProviderClient
 import com.example.modules.aiprovider.ChatPromptMessage
 import com.example.modules.aiprovider.StreamChunk
+import com.example.modules.background.AgentBackgroundWorker
 import com.example.modules.background.AgentExecutionService
 import com.example.modules.core.AppContainer
 import com.example.modules.core.database.AIModelEntity
@@ -18,6 +19,7 @@ import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.MessageEntity
 import com.example.modules.core.database.ProjectEntity
 import com.example.modules.core.database.ProjectMemoryProfileEntity
+import com.example.modules.core.database.QueuedPromptEntity
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.core.database.WorkflowEntity
 import com.example.modules.memory.MemoryAndKnowledgeRepository
@@ -25,6 +27,7 @@ import com.example.modules.modelrouter.ChatMode
 import com.example.modules.modelrouter.ModelRouter
 import com.example.modules.modelrouter.RoutingDecision
 import com.example.modules.modelrouter.RoutingRequest
+import org.json.JSONArray
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,11 +58,15 @@ data class ChatUiState(
     val secondaryStreamingBuffer: String = "",
     val lastRoutingDecision: RoutingDecision? = null,
     val agentModeEnabled: Boolean = true,
+    val endlessMode: Boolean = true,
     val maxAgentSteps: Int = 12,
     val agentProgress: AgentLoopLiveProgress = AgentLoopLiveProgress(),
     val pendingApproval: PendingToolApproval? = null,
     val unfinishedTasksCount: Int = 0,
     val runningTasksCount: Int = 0,
+    val queuedPrompts: List<QueuedPromptEntity> = emptyList(),
+    val pendingResearchPaths: List<String> = emptyList(),
+    val isSyncingModels: String? = null,
     val workflows: List<WorkflowEntity> = emptyList(),
     val cloudWorkspaces: List<CloudWorkspaceEntity> = emptyList(),
     val toolActivityLabel: String? = null,
@@ -83,9 +90,12 @@ class ChatViewModel(
     private val _secondaryStreamingBuffer = MutableStateFlow("")
     private val _lastRouting = MutableStateFlow<RoutingDecision?>(null)
     private val _agentMode = MutableStateFlow(true)
+    private val _endlessMode = MutableStateFlow(true)
     private val _maxAgentSteps = MutableStateFlow(12)
     private val _agentProgress = MutableStateFlow(AgentLoopLiveProgress())
     private val _pendingApproval = MutableStateFlow<PendingToolApproval?>(null)
+    private val _pendingResearchPaths = MutableStateFlow<List<String>>(emptyList())
+    private val _isSyncingModels = MutableStateFlow<String?>(null)
     private val _toolActivity = MutableStateFlow<String?>(null)
     private val _statusBanner = MutableStateFlow<String?>(null)
 
@@ -105,6 +115,15 @@ class ChatViewModel(
         _pendingApproval
     ) { tasks, workflows, clouds, profiles, approval ->
         ControlMeta(tasks, workflows, clouds, profiles, approval)
+    }
+
+    private val queueMetaFlow = combine(
+        container.database.chatDao().observeQueuedPrompts(),
+        _endlessMode,
+        _pendingResearchPaths,
+        _isSyncingModels
+    ) { queued, endless, resPaths, syncing ->
+        QueueMeta(queued, endless, resPaths, syncing)
     }
 
     val uiState: StateFlow<ChatUiState> = combine(
@@ -180,6 +199,13 @@ class ChatViewModel(
             cloudWorkspaces = meta.clouds,
             activeProjectMemory = activeMem
         )
+    }.combine(queueMetaFlow) { state, qMeta ->
+        state.copy(
+            queuedPrompts = qMeta.queuedPrompts,
+            endlessMode = qMeta.endlessMode,
+            pendingResearchPaths = qMeta.researchPaths,
+            isSyncingModels = qMeta.syncingProviderId
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatUiState())
 
     private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
@@ -190,12 +216,25 @@ class ChatViewModel(
         val profiles: List<ProjectMemoryProfileEntity>,
         val approval: PendingToolApproval?
     )
+    private data class QueueMeta(
+        val queuedPrompts: List<QueuedPromptEntity>,
+        val endlessMode: Boolean,
+        val researchPaths: List<String>,
+        val syncingProviderId: String?
+    )
 
     init {
         viewModelScope.launch {
             chatRepo.observeConversations().collect { list ->
                 if (_activeConversationId.value == null && list.isNotEmpty()) {
                     _activeConversationId.value = list.first().id
+                }
+            }
+        }
+        viewModelScope.launch {
+            container.database.settingsDao().observeSettings().collect { s ->
+                if (s != null) {
+                    _endlessMode.value = s.endlessModeDefault
                 }
             }
         }
@@ -220,10 +259,18 @@ class ChatViewModel(
     fun updateSearchQuery(query: String) { _searchQuery.value = query }
     fun selectFolder(folder: String) { _selectedFolder.value = folder }
     fun toggleAgentMode() { _agentMode.value = !_agentMode.value }
+    fun toggleEndlessMode() {
+        val next = !_endlessMode.value
+        _endlessMode.value = next
+        viewModelScope.launch {
+            val s = container.database.settingsDao().getSettingsOnce() ?: UserSettingsEntity()
+            container.database.settingsDao().upsert(s.copy(endlessModeDefault = next))
+        }
+    }
     fun cycleMaxAgentSteps() {
         _maxAgentSteps.value = when (_maxAgentSteps.value) {
             6 -> 12
-            12 -> 20
+            12 -> 24
             else -> 6
         }
     }
@@ -231,6 +278,135 @@ class ChatViewModel(
         container.activeProjectId.value = projectId
     }
     fun clearBanner() { _statusBanner.value = null }
+
+    fun syncProviderModels(provider: AIProviderEntity) {
+        viewModelScope.launch {
+            _isSyncingModels.value = provider.id
+            val fetched = aiClient.fetchAvailableModels(provider)
+            _isSyncingModels.value = null
+            fetched.onSuccess { list ->
+                val custom = container.database.aiProviderDao().getModelsOnce()
+                    .filter { it.providerId == provider.id && it.id.contains("_custom_") }
+                val merged = (custom + list).distinctBy { it.modelIdentifier }
+                container.database.aiProviderDao().deleteModelsForProvider(provider.id)
+                container.database.aiProviderDao().upsertModels(merged)
+                _statusBanner.value = "Synced ${list.size} model(s) from ${provider.name} API."
+            }.onFailure { err ->
+                _statusBanner.value = "Model fetch failed (${provider.name}): ${err.message}"
+            }
+        }
+    }
+
+    fun syncAllEnabledProviderModels() {
+        viewModelScope.launch {
+            val enabled = container.database.aiProviderDao().getProvidersOnce().filter { it.isEnabled }
+            if (enabled.isEmpty()) {
+                _statusBanner.value = "No enabled AI providers to sync."
+                return@launch
+            }
+            var totalFetched = 0
+            for (prov in enabled) {
+                _isSyncingModels.value = prov.id
+                aiClient.fetchAvailableModels(prov).onSuccess { list ->
+                    val custom = container.database.aiProviderDao().getModelsOnce()
+                        .filter { it.providerId == prov.id && it.id.contains("_custom_") }
+                    val merged = (custom + list).distinctBy { it.modelIdentifier }
+                    container.database.aiProviderDao().deleteModelsForProvider(prov.id)
+                    container.database.aiProviderDao().upsertModels(merged)
+                    totalFetched += list.size
+                }
+            }
+            _isSyncingModels.value = null
+            _statusBanner.value = "Synced $totalFetched live model(s) across ${enabled.size} provider(s)."
+        }
+    }
+
+    fun uploadResearchFileToWorkspace(resolver: ContentResolver, uri: Uri) {
+        viewModelScope.launch {
+            val attachment = chatRepo.readAttachmentFromUri(resolver, uri)
+            if (attachment == null) {
+                _statusBanner.value = "Could not read selected research file."
+                return@launch
+            }
+            _pendingAttachments.value = _pendingAttachments.value + attachment
+
+            val existingProj = container.activeProjectId.value?.let { container.database.projectDao().getProject(it) }
+                ?: container.projectManager.createProject(
+                    name = "Research Build Workspace",
+                    description = "Autonomous 24/7 workspace seeded from uploaded research spec",
+                    primaryLanguage = "Kotlin"
+                ).also { container.activeProjectId.value = it.id }
+
+            val safeName = attachment.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val relPath = "research/$safeName"
+            val contentToSave = attachment.extractedText.ifBlank { "[Attached image/binary: ${attachment.name}]" }
+            container.projectManager.writeFile(existingProj, relPath, contentToSave)
+            _pendingResearchPaths.value = (_pendingResearchPaths.value + relPath).distinct()
+            _statusBanner.value = "Saved research spec to ${existingProj.name}/$relPath"
+        }
+    }
+
+    fun enqueueResearchPrompt(
+        title: String,
+        promptText: String,
+        endless: Boolean = _endlessMode.value,
+        runNow: Boolean = true
+    ) {
+        val cleanPrompt = promptText.trim()
+        if (cleanPrompt.isBlank()) return
+        viewModelScope.launch {
+            val conv = uiState.value.activeConversation ?: chatRepo.createConversation(
+                title = title.ifBlank { cleanPrompt.take(36) },
+                mode = ChatMode.AGENT.name
+            ).also { _activeConversationId.value = it.id }
+
+            val activeProjId = container.activeProjectId.value
+                ?: container.database.settingsDao().getSettingsOnce()?.activeProjectId
+
+            val queued = QueuedPromptEntity(
+                id = "qp_" + UUID.randomUUID().toString().take(8),
+                conversationId = conv.id,
+                projectId = activeProjId,
+                title = title.trim().ifBlank { cleanPrompt.take(40) },
+                promptText = cleanPrompt,
+                researchFilePathsJson = JSONArray(_pendingResearchPaths.value).toString(),
+                endlessMode = endless,
+                status = "QUEUED",
+                lastStepSummary = "Queued for 24/7 autonomous execution"
+            )
+            container.database.chatDao().upsertQueuedPrompt(queued)
+            _pendingResearchPaths.value = emptyList()
+            _pendingAttachments.value = emptyList()
+
+            if (runNow) {
+                val settings = container.database.settingsDao().getSettingsOnce()
+                AgentExecutionService.startFromForeground(container.context, "24/7 Queue: ${queued.title}")
+                AgentBackgroundWorker.enqueueQueuedRecovery(
+                    context = container.context,
+                    requireBatteryNotLow = !(settings?.allowLowBatteryExecution ?: true)
+                )
+            }
+            _statusBanner.value = "Enqueued '${queued.title}' for 24/7 autonomous background execution."
+        }
+    }
+
+    fun runQueueNow() {
+        viewModelScope.launch {
+            val settings = container.database.settingsDao().getSettingsOnce()
+            AgentExecutionService.startFromForeground(container.context, "Running 24/7 prompt queue")
+            AgentBackgroundWorker.enqueueQueuedRecovery(
+                context = container.context,
+                requireBatteryNotLow = !(settings?.allowLowBatteryExecution ?: true)
+            )
+            _statusBanner.value = "Triggered 24/7 background prompt runner."
+        }
+    }
+
+    fun deleteQueuedPrompt(id: String) {
+        viewModelScope.launch {
+            container.database.chatDao().deleteQueuedPrompt(id)
+        }
+    }
 
     fun approvePendingTool(approved: Boolean) {
         _pendingApproval.value = null
@@ -383,6 +559,10 @@ class ChatViewModel(
             )
             chatRepo.saveMessage(userMsg)
             _pendingAttachments.value = emptyList()
+            val attachedResearch = _pendingResearchPaths.value
+            if (attachedResearch.isNotEmpty()) {
+                _pendingResearchPaths.value = emptyList()
+            }
 
             val updatedTitle = if (conv.title == "New Session" || conv.title.endsWith("Session")) {
                 clean.take(40).ifBlank { conv.title }
@@ -429,6 +609,15 @@ class ChatViewModel(
         _secondaryStreamingBuffer.value = ""
         _agentProgress.value = _agentProgress.value.copy(isRunning = false, statusLabel = "Stopped")
         _toolActivity.value = null
+        viewModelScope.launch {
+            container.agentOrchestrator.pauseAll()
+            val pending = container.database.chatDao().getPendingQueuedPromptsOnce()
+            pending.filter { it.status == "RUNNING" }.forEach { q ->
+                container.database.chatDao().upsertQueuedPrompt(
+                    q.copy(status = "STOPPED", lastStepSummary = "Stopped by owner at step ${q.currentIteration}", updatedAt = System.currentTimeMillis())
+                )
+            }
+        }
         AgentExecutionService.stop(container.context)
     }
 
@@ -512,7 +701,10 @@ class ChatViewModel(
             if (activeProj != null) {
                 runCatching { container.projectManager.analyzeAndIndexProjectMemory(activeProj) }
             }
-            AgentExecutionService.startFromForeground(container.context, "Chat Agent Loop (${_maxAgentSteps.value} steps)")
+            AgentExecutionService.startFromForeground(
+                container.context,
+                if (_endlessMode.value) "Endless Agent Loop (∞)" else "Chat Agent Loop (${_maxAgentSteps.value} steps)"
+            )
             try {
                 container.autonomousChatAgentLoop.runLoop(
                     conversation = conv,
@@ -521,6 +713,7 @@ class ChatViewModel(
                     initialPromptMessages = promptMessages,
                     activeProjectName = activeProj?.name,
                     maxIterations = _maxAgentSteps.value,
+                    endlessMode = _endlessMode.value,
                     requestApproval = { approval ->
                         val deferred = CompletableDeferred<Boolean>()
                         approvalDeferred = deferred

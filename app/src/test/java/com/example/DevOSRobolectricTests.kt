@@ -21,7 +21,9 @@ import com.example.modules.core.database.AgentTaskEntity
 import com.example.modules.core.database.ConversationEntity
 import com.example.modules.core.database.DevOSDatabase
 import com.example.modules.core.database.MemoryEntryEntity
+import com.example.modules.core.database.QueuedPromptEntity
 import com.example.modules.core.database.TaskCheckpointEntity
+import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.core.database.WorkflowEntity
 import com.example.modules.core.database.WorkflowNodeEntity
 import com.example.modules.navigation.DevOSAppRoot
@@ -478,7 +480,22 @@ class DevOSRobolectricTests {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("chat_message_input").assertIsDisplayed()
         composeRule.onNodeWithTag("chat_agent_mode_toggle").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_endless_toggle").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_upload_research_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_queue_button").assertIsDisplayed()
+
+        // Toggle endless -> finite mode and verify step count chip appears, then toggle back
+        composeRule.onNodeWithTag("chat_endless_toggle").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("chat_agent_steps_button").assertIsDisplayed()
+
+        // Open searchable API model picker dialog
+        composeRule.onNodeWithTag("chat_model_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_model_picker_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_sync_models_button").assertIsDisplayed()
+        composeRule.onNodeWithText("Close").performClick()
+        composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("nav_agents").performClick()
         composeRule.waitForIdle()
@@ -506,5 +523,219 @@ class DevOSRobolectricTests {
         composeRule.onNodeWithTag("control_run_worker").assertIsDisplayed()
 
         container.database.close()
+    }
+
+    @Test
+    fun `ai provider client fetches and parses live models from OpenAI and Gemini APIs`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val serverJob = launch(Dispatchers.IO) {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                socket.use { s ->
+                    val input = s.getInputStream()
+                    val headerBytes = ByteArrayOutputStream()
+                    var prev4 = 0
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        headerBytes.write(b)
+                        prev4 = (prev4 shl 8) or (b and 0xFF)
+                        if (prev4 == 0x0D0A0D0A) break
+                    }
+                    val firstLine = headerBytes.toString(Charsets.UTF_8.name()).lines().firstOrNull().orEmpty()
+                    val path = firstLine.split(" ").getOrNull(1).orEmpty()
+                    val body = if (path.contains("v1beta")) {
+                        """{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576,"outputTokenLimit":8192,"supportedGenerationMethods":["generateContent"]},{"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}]}"""
+                    } else {
+                        """{"data":[{"id":"gpt-4.1-mini"},{"id":"o4-mini"},{"id":"text-embedding-3-large"},{"id":"whisper-1"}]}"""
+                    }
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    s.getOutputStream().write(resp.toByteArray())
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+
+        try {
+            val encryptedKey = container.cryptoManager.encrypt("test-key-123")
+            val openaiProv = AIProviderEntity(
+                id = "p_oai",
+                name = "OpenAI Local",
+                providerType = ProviderType.OPENAI.name,
+                baseUrl = "http://127.0.0.1:${server.localPort}/v1",
+                encryptedApiKey = encryptedKey,
+                apiKeyPreview = "test"
+            )
+            val oaiRes = container.aiProviderClient.fetchAvailableModels(openaiProv)
+            assertTrue("OpenAI model fetch failed: ${oaiRes.exceptionOrNull()?.message}", oaiRes.isSuccess)
+            val oaiList = oaiRes.getOrThrow()
+            assertEquals(2, oaiList.size)
+            assertTrue(oaiList.any { it.modelIdentifier == "gpt-4.1-mini" && it.tier == "FAST" })
+            assertTrue(oaiList.any { it.modelIdentifier == "o4-mini" && it.tier == "REASONING" })
+
+            val geminiProv = AIProviderEntity(
+                id = "p_gem",
+                name = "Gemini Local",
+                providerType = ProviderType.GEMINI.name,
+                baseUrl = "http://127.0.0.1:${server.localPort}/v1beta",
+                encryptedApiKey = encryptedKey,
+                apiKeyPreview = "test"
+            )
+            val gemRes = container.aiProviderClient.fetchAvailableModels(geminiProv)
+            assertTrue("Gemini model fetch failed: ${gemRes.exceptionOrNull()?.message}", gemRes.isSuccess)
+            val gemList = gemRes.getOrThrow()
+            assertEquals(1, gemList.size)
+            assertEquals("gemini-2.5-pro", gemList.first().modelIdentifier)
+            assertEquals("REASONING", gemList.first().tier)
+        } finally {
+            server.close()
+            serverJob.cancel()
+            container.database.close()
+        }
+    }
+
+    @Test
+    fun `chat tool executor supports batch_write_files and read_files_batch across workspace`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        try {
+            val exec = container.chatToolExecutor
+            val pRes = exec.execute(ParsedToolCall("create_project", Json.parseToJsonElement("""{"name":"BatchApp","primaryLanguage":"Kotlin"}""").jsonObject))
+            assertTrue(pRes.success)
+
+            val batchWrite = exec.execute(
+                ParsedToolCall(
+                    "batch_write_files",
+                    Json.parseToJsonElement("""{"files":[{"path":"src/A.kt","content":"fun a() = 1"},{"path":"src/B.kt","content":"fun b() = 2"}]}""").jsonObject
+                )
+            )
+            assertTrue(batchWrite.success)
+            assertTrue(batchWrite.output.contains("Batch wrote 2 file(s)"))
+
+            val batchRead = exec.execute(
+                ParsedToolCall(
+                    "read_files_batch",
+                    Json.parseToJsonElement("""{"paths":["src/A.kt","src/B.kt"]}""").jsonObject
+                )
+            )
+            assertTrue(batchRead.success)
+            assertTrue(batchRead.output.contains("fun a() = 1"))
+            assertTrue(batchRead.output.contains("fun b() = 2"))
+        } finally {
+            container.database.close()
+        }
+    }
+
+    @Test
+    fun `queued prompts and 1 percent battery persistence override work together`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        try {
+            container.database.settingsDao().upsert(
+                UserSettingsEntity(allowLowBatteryExecution = true, endlessModeDefault = true, batteryLowThresholdPct = 20)
+            )
+            val telemetry = container.resourcePolicyEngine.refreshTelemetry()
+            assertTrue(telemetry.lowBatteryOverrideEnabled)
+            assertTrue(telemetry.policyMessage.contains("1% Persistence Override") || telemetry.concurrencyCap > 0)
+
+            val qp = QueuedPromptEntity(
+                id = "qp_test_1",
+                conversationId = "conv_1",
+                projectId = null,
+                title = "24/7 Test Task",
+                promptText = "Build complete project",
+                researchFilePathsJson = "[\"research/spec.md\"]",
+                endlessMode = true,
+                status = "QUEUED"
+            )
+            container.database.chatDao().upsertQueuedPrompt(qp)
+            val pending = container.database.chatDao().getPendingQueuedPromptsOnce()
+            assertEquals(1, pending.size)
+            assertEquals("24/7 Test Task", pending.first().title)
+        } finally {
+            container.database.close()
+        }
+    }
+
+    @Test
+    fun `endless autonomous loop performs context compaction across waves`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val turnCounter = AtomicInteger(0)
+
+        val serverJob = launch(Dispatchers.IO) {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                val turn = turnCounter.incrementAndGet()
+                socket.use { s ->
+                    val input = s.getInputStream()
+                    val headerBytes = ByteArrayOutputStream()
+                    var prev4 = 0
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        headerBytes.write(b)
+                        prev4 = (prev4 shl 8) or (b and 0xFF)
+                        if (prev4 == 0x0D0A0D0A) break
+                    }
+                    val headers = headerBytes.toString(Charsets.UTF_8.name())
+                    val contentLength = headers.lines()
+                        .firstOrNull { it.lowercase().startsWith("content-length:") }
+                        ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+                    if (contentLength > 0) {
+                        val reqBody = ByteArray(contentLength)
+                        var offset = 0
+                        while (offset < contentLength) {
+                            val r = input.read(reqBody, offset, contentLength - offset)
+                            if (r <= 0) break
+                            offset += r
+                        }
+                    }
+
+                    val assistantContent = if (turn <= 7) {
+                        "Writing step $turn file.\n```tool_call\n{\"tool\":\"write_file\",\"args\":{\"path\":\"src/File$turn.kt\",\"content\":\"fun f$turn() = $turn\"}}\n```"
+                    } else {
+                        "Endless multi-wave build finished cleanly after $turn steps."
+                    }
+
+                    val escaped = assistantContent.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                    val body = """{"choices":[{"message":{"content":"$escaped"}}],"usage":{"prompt_tokens":30,"completion_tokens":20}}"""
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    s.getOutputStream().write(resp.toByteArray())
+                    s.getOutputStream().flush()
+                }
+            }
+        }
+
+        try {
+            val prov = AIProviderEntity("p_endless", "Local", ProviderType.CUSTOM.name, "http://127.0.0.1:${server.localPort}/v1", "", "none", supportsStreaming = false)
+            val model = AIModelEntity("m_endless", prov.id, "endless-coder", "Endless Coder", supportsStreaming = false)
+            container.database.aiProviderDao().upsert(prov)
+            container.database.aiProviderDao().upsertModels(listOf(model))
+            val conv = ConversationEntity(id = "conv_endless", title = "Endless Wave Test", mode = "AGENT")
+            container.database.chatDao().upsertConversation(conv)
+
+            var maxWaveSeen = 1
+            container.autonomousChatAgentLoop.runLoop(
+                conversation = conv,
+                provider = prov,
+                model = model,
+                initialPromptMessages = listOf(ChatPromptMessage("user", "Build 7 files in endless mode")),
+                activeProjectName = null,
+                endlessMode = true,
+                onProgress = { prog -> if (prog.waveNumber > maxWaveSeen) maxWaveSeen = prog.waveNumber },
+                onStreamingDelta = {}
+            )
+
+            assertEquals(8, turnCounter.get())
+            assertTrue("Expected Wave 2 compaction after 6+ steps, got $maxWaveSeen", maxWaveSeen >= 2)
+        } finally {
+            server.close()
+            serverJob.cancel()
+            container.database.close()
+        }
     }
 }

@@ -35,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -56,8 +57,11 @@ fun SettingsScreen(
     viewModel: WorkstationViewModel,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val providers by viewModel.providers.collectAsStateWithLifecycle()
+    val models by viewModel.models.collectAsStateWithLifecycle()
+    val isSyncingId by viewModel.isSyncingModels.collectAsStateWithLifecycle()
     val testResult by viewModel.providerTestResult.collectAsStateWithLifecycle()
     val backups by viewModel.backups.collectAsStateWithLifecycle()
 
@@ -114,10 +118,15 @@ fun SettingsScreen(
 
             items(providers, key = { it.id }) { prov ->
                 val latestTest = testResult?.takeIf { it.first == prov.id }?.second
+                val modelCount = models.count { it.providerId == prov.id }
+                val syncingThis = isSyncingId == prov.id
                 HairlinePanel {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("${prov.name} (${prov.providerType})", style = MaterialTheme.typography.titleSmall)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("${prov.name} (${prov.providerType})", style = MaterialTheme.typography.titleSmall)
+                                StatusPill("$modelCount models", CyanAccent, showDot = false)
+                            }
                             Text("${prov.baseUrl} · Key ${prov.apiKeyPreview.ifBlank { "none" }}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = prov.isEnabled, onCheckedChange = { viewModel.toggleProvider(prov) })
@@ -129,8 +138,15 @@ fun SettingsScreen(
                             color = if (res.success) EmeraldPrimary else CoralError
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(onClick = { viewModel.testProviderConnection(prov) }) { Text("Test Connection") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { viewModel.testProviderConnection(prov) }) { Text("Test") }
+                        TextButton(
+                            onClick = { viewModel.syncProviderModels(prov) },
+                            enabled = !syncingThis,
+                            modifier = Modifier.testTag("settings_sync_models_${prov.id}")
+                        ) {
+                            Text(if (syncingThis) "Syncing..." else "Sync Models")
+                        }
                         TextButton(onClick = { editingProvider = prov; showProviderDialog = true }) { Text("Edit") }
                         TextButton(onClick = { viewModel.deleteProvider(prov.id) }) { Text("Remove", color = CoralError) }
                     }
@@ -138,9 +154,37 @@ fun SettingsScreen(
             }
 
             item {
-                SectionLabel("Workstation Preferences & Security")
+                SectionLabel("24/7 Autonomous Persistence & Preferences")
                 Spacer(Modifier.height(6.dp))
                 HairlinePanel {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("1% Battery Persistence Override", style = MaterialTheme.typography.bodyMedium)
+                            Text("Keep queued coding agents & WorkManager running down to 1% battery", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = settings?.allowLowBatteryExecution ?: true,
+                            onCheckedChange = { v -> viewModel.updateSettings { it.copy(allowLowBatteryExecution = v) } },
+                            modifier = Modifier.testTag("settings_low_battery_switch")
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Endless Coding Loop (∞) Default", style = MaterialTheme.typography.bodyMedium)
+                            Text("Run with rolling memory compaction until 100% done or stopped", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = settings?.endlessModeDefault ?: true,
+                            onCheckedChange = { v -> viewModel.updateSettings { it.copy(endlessModeDefault = v) } },
+                            modifier = Modifier.testTag("settings_endless_default_switch")
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.openBatteryOptimizationSettings(context) },
+                        modifier = Modifier.fillMaxWidth().testTag("settings_battery_whitelist_button")
+                    ) {
+                        Text("Open Android Battery Optimization Settings (Allow 24/7)")
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("Dark Workstation Theme", style = MaterialTheme.typography.bodyMedium)
                         Switch(
@@ -201,7 +245,7 @@ fun SettingsScreen(
             item {
                 HairlinePanel(onClick = { showTracker = !showTracker }) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Module Implementation Tracker (39 Modules)", style = MaterialTheme.typography.titleSmall)
+                        Text("Module Implementation Tracker (41 Modules)", style = MaterialTheme.typography.titleSmall)
                         StatusPill("${FeatureImplementationTracker.modules.size} Active", CyanAccent)
                     }
                     if (showTracker) {

@@ -108,8 +108,14 @@ data class AgentLoopLiveProgress(
     val isRunning: Boolean = false,
     val currentIteration: Int = 0,
     val maxIterations: Int = 12,
+    val endlessMode: Boolean = false,
+    val waveNumber: Int = 1,
+    val startedAtMs: Long = 0L,
+    val activeModelName: String = "",
     val statusLabel: String = "",
-    val stageLabel: String = "UNDERSTAND",
+    val stageLabel: String = "PLAN",
+    val currentThoughtPreview: String = "",
+    val recentFileEvents: List<String> = emptyList(),
     val recentTraces: List<AgentToolTrace> = emptyList(),
     val touchedFilesCount: Int = 0,
     val createdAgentsCount: Int = 0,
@@ -260,7 +266,9 @@ class ChatToolExecutor(
                 "index_project_memory" -> execIndexProjectMemory(argsPreview)
                 "list_files" -> execListFiles(args, argsPreview)
                 "read_file" -> execReadFile(args, argsPreview)
+                "read_files_batch" -> execReadFilesBatch(args, argsPreview)
                 "write_file" -> execWriteFile(args, argsPreview)
+                "batch_write_files" -> execBatchWriteFiles(args, argsPreview)
                 "patch_file" -> execPatchFile(args, argsPreview)
                 "delete_file" -> execDeleteFile(args, argsPreview)
                 "search_code" -> execSearchCode(args, argsPreview)
@@ -431,18 +439,26 @@ class ChatToolExecutor(
     private suspend fun execListFiles(args: JsonObject, preview: String): ToolExecutionOutcome {
         val proj = getOrCreateActiveProject()
         val sub = strArg(args, "path")?.trim('/', '\\').orEmpty()
+        val offset = (intArg(args, "offset") ?: 0).coerceAtLeast(0)
+        val limit = (intArg(args, "limit") ?: 400).coerceIn(1, 800)
         val root = File(proj.rootPath)
         val base = if (sub.isBlank()) root else projectManager.resolveConfined(root, sub)
         if (!base.exists()) {
             return ToolExecutionOutcome("list_files", false, "Path '$sub' does not exist in ${proj.name}.", preview, projectId = proj.id)
         }
-        val files = base.walkTopDown()
+        val allFiles = base.walkTopDown()
             .filter { it.isFile && !it.path.contains("${File.separator}.devos-git${File.separator}") }
-            .take(150)
-            .map { "${it.relativeTo(root).path} (${it.length()} B)" }
+            .sortedBy { it.relativeTo(root).path }
             .toList()
-        val text = if (files.isEmpty()) "(workspace has no files)" else files.joinToString("\n")
-        return ToolExecutionOutcome("list_files", true, "Files in ${proj.name}:\n$text", preview, projectId = proj.id)
+        val page = allFiles.drop(offset).take(limit)
+            .map { "${it.relativeTo(root).path} (${it.length()} B)" }
+        val text = if (page.isEmpty()) "(workspace has no files at offset $offset)" else page.joinToString("\n")
+        val footer = if (allFiles.size > offset + page.size) {
+            "\n... Showing ${offset + 1}..${offset + page.size} of ${allFiles.size} files (pass offset=${offset + page.size} to read more)"
+        } else {
+            "\nTotal files: ${allFiles.size}"
+        }
+        return ToolExecutionOutcome("list_files", true, "Files in ${proj.name}:\n$text$footer", preview, projectId = proj.id)
     }
 
     private suspend fun execReadFile(args: JsonObject, preview: String): ToolExecutionOutcome {
@@ -455,20 +471,50 @@ class ChatToolExecutor(
         val startLine = intArg(args, "startLine")
         val endLine = intArg(args, "endLine")
         val lines = content.lines()
-        val sliced = if (startLine != null || endLine != null) {
-            val s = ((startLine ?: 1) - 1).coerceIn(0, lines.size)
-            val e = (endLine ?: lines.size).coerceIn(s, lines.size)
-            lines.subList(s, e).mapIndexed { idx, l -> "${s + idx + 1}: $l" }.joinToString("\n")
-        } else {
-            lines.take(300).mapIndexed { idx, l -> "${idx + 1}: $l" }.joinToString("\n")
-        }
+        val s = ((startLine ?: 1) - 1).coerceIn(0, lines.size)
+        val e = (endLine ?: (s + 500)).coerceIn(s, lines.size)
+        val sliced = lines.subList(s, e).mapIndexed { idx, l -> "${s + idx + 1}: $l" }.joinToString("\n")
+        val moreHint = if (e < lines.size) "\n... [${lines.size - e} more lines; call read_file with startLine=${e + 1}, endLine=${(e + 500).coerceAtMost(lines.size)}]" else ""
         return ToolExecutionOutcome(
             toolName = "read_file",
             success = true,
-            output = "File $path (${lines.size} lines):\n$sliced",
+            output = "File $path (lines ${s + 1}..$e of ${lines.size}):\n$sliced$moreHint",
             argsSummary = preview,
             projectId = proj.id,
             filePath = path
+        )
+    }
+
+    private suspend fun execReadFilesBatch(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val pathsArr = args["paths"] as? JsonArray
+            ?: return ToolExecutionOutcome("read_files_batch", false, "Missing 'paths' array.", preview)
+        val proj = getOrCreateActiveProject()
+        val paths = pathsArr.mapNotNull { (it as? JsonPrimitive)?.content }.take(12)
+        if (paths.isEmpty()) {
+            return ToolExecutionOutcome("read_files_batch", false, "'paths' array is empty.", preview, projectId = proj.id)
+        }
+        val out = StringBuilder()
+        var foundCount = 0
+        for (p in paths) {
+            val file = runCatching { projectManager.resolveConfined(File(proj.rootPath), p) }.getOrNull()
+            if (file == null || !file.exists() || !file.isFile) {
+                out.append("=== $p [NOT FOUND] ===\n\n")
+                continue
+            }
+            foundCount++
+            val lines = file.readText().lines()
+            val snippet = lines.take(260).mapIndexed { idx, l -> "${idx + 1}: $l" }.joinToString("\n")
+            out.append("=== $p (${lines.size} lines) ===\n$snippet")
+            if (lines.size > 260) out.append("\n... [${lines.size - 260} more lines; use read_file for remaining lines]")
+            out.append("\n\n")
+        }
+        return ToolExecutionOutcome(
+            toolName = "read_files_batch",
+            success = foundCount > 0,
+            output = out.toString().trim(),
+            argsSummary = "${paths.size} file(s)",
+            projectId = proj.id,
+            filePath = paths.firstOrNull()
         )
     }
 
@@ -487,6 +533,38 @@ class ChatToolExecutor(
             argsSummary = path,
             projectId = proj.id,
             filePath = path
+        )
+    }
+
+    private suspend fun execBatchWriteFiles(args: JsonObject, preview: String): ToolExecutionOutcome {
+        val filesArr = args["files"] as? JsonArray
+            ?: return ToolExecutionOutcome("batch_write_files", false, "Missing 'files' array of {path, content}.", preview)
+        val proj = getOrCreateActiveProject()
+        val results = mutableListOf<String>()
+        var lastPath: String? = null
+        var errorCount = 0
+        for (elem in filesArr) {
+            val obj = elem as? JsonObject ?: continue
+            val path = strArg(obj, "path") ?: continue
+            val content = strArg(obj, "content") ?: continue
+            projectManager.writeFile(proj, path, content)
+            lastPath = path
+            val lang = projectManager.detectLanguage(path)
+            val diags = CodeEditorEngine.runStaticDiagnostics(content, lang)
+            val errs = diags.count { it.severity == "ERROR" }
+            errorCount += errs
+            results.add("• $path (${content.lines().size} lines, ${diags.size} diag(s))")
+        }
+        if (results.isEmpty()) {
+            return ToolExecutionOutcome("batch_write_files", false, "No valid {path, content} entries provided.", preview, projectId = proj.id)
+        }
+        return ToolExecutionOutcome(
+            toolName = "batch_write_files",
+            success = errorCount == 0,
+            output = "Batch wrote ${results.size} file(s) in ${proj.name}:\n${results.joinToString("\n")}",
+            argsSummary = "${results.size} files (${lastPath ?: ""})",
+            projectId = proj.id,
+            filePath = lastPath
         )
     }
 
@@ -1136,9 +1214,11 @@ class AutonomousChatAgentLoop(
         initialPromptMessages: List<ChatPromptMessage>,
         activeProjectName: String?,
         maxIterations: Int = 12,
+        endlessMode: Boolean = false,
         timeBudgetMs: Long = 240_000L,
         tokenBudget: Int = 64_000,
         requestApproval: (suspend (PendingToolApproval) -> Boolean)? = null,
+        onIterationCheckpoint: (suspend (Int, String) -> Unit)? = null,
         onProgress: (AgentLoopLiveProgress) -> Unit,
         onStreamingDelta: (String) -> Unit
     ) {
@@ -1146,15 +1226,22 @@ class AutonomousChatAgentLoop(
         val workingMessages = initialPromptMessages.toMutableList()
         val allTraces = mutableListOf<AgentToolTrace>()
         val callCounts = mutableMapOf<String, Int>()
+        val recentFiles = mutableListOf<String>()
+        val waveSummaries = mutableListOf<String>()
 
         var touchedFiles = 0
         var createdAgents = 0
         var createdWorkflows = 0
         var totalTokensUsed = 0
         var totalCostUsd = 0.0
+        var waveNumber = 1
+        var lastCompletedStep = 0
 
-        val cappedMax = maxIterations.coerceIn(2, 24)
-        val toolProtocol = buildAgentProtocolSystemPrompt(activeProjectName, cappedMax)
+        val effectiveMax = if (endlessMode) 200 else maxIterations.coerceIn(2, 24)
+        val effectiveTimeBudget = if (endlessMode) Long.MAX_VALUE else timeBudgetMs
+        val effectiveTokenBudget = if (endlessMode) Int.MAX_VALUE else tokenBudget
+
+        val toolProtocol = buildAgentProtocolSystemPrompt(activeProjectName, effectiveMax, endlessMode)
         if (workingMessages.isNotEmpty() && workingMessages[0].role == "system") {
             workingMessages[0] = workingMessages[0].copy(
                 content = workingMessages[0].content + "\n\n" + toolProtocol
@@ -1162,20 +1249,61 @@ class AutonomousChatAgentLoop(
         } else {
             workingMessages.add(0, ChatPromptMessage("system", toolProtocol))
         }
+        val pinnedSystemMsg = workingMessages.first()
+        val pinnedGoalMsg = workingMessages.firstOrNull { it.role == "user" }
 
-        for (iteration in 1..cappedMax) {
+        for (iteration in 1..effectiveMax) {
             if (!currentCoroutineContext().isActive || agentOrchestrator.isEmergencyStopped.value) {
                 break
             }
 
-            // Time & Token Budget Loop Guards
+            // Rolling Context Compaction every 6 iterations so endless loops never overflow context limits
+            if (iteration > 1 && iteration % 6 == 1) {
+                waveNumber++
+                val waveDigest = "Wave ${waveNumber - 1} (Steps ${iteration - 6}..${iteration - 1}): " +
+                    "$touchedFiles file writes (${recentFiles.takeLast(8).joinToString()}), " +
+                    "${allTraces.takeLast(12).joinToString { "${it.toolName}:${it.status}" }}."
+                waveSummaries.add(waveDigest)
+                runCatching {
+                    telemetryDao.upsertMemory(
+                        com.example.modules.core.database.MemoryEntryEntity(
+                            id = "mem_wave_${conversation.id}_$waveNumber",
+                            scope = "CONVERSATION",
+                            scopeId = conversation.id,
+                            title = "Autonomous Loop Wave ${waveNumber - 1} Checkpoint",
+                            content = waveDigest,
+                            keywords = "compaction wave $waveNumber",
+                            importance = 8,
+                            isCompressed = true
+                        )
+                    )
+                }
+                val recentTail = workingMessages.takeLast(4)
+                workingMessages.clear()
+                workingMessages.add(pinnedSystemMsg)
+                if (pinnedGoalMsg != null) workingMessages.add(pinnedGoalMsg)
+                workingMessages.add(
+                    ChatPromptMessage(
+                        role = "user",
+                        content = buildString {
+                            append("[CONTEXT COMPACTION · WAVE $waveNumber · Step $iteration]\n")
+                            append("Completed waves summary:\n")
+                            waveSummaries.takeLast(6).forEach { append("- $it\n") }
+                            append("Recent files touched: ${recentFiles.takeLast(15).joinToString(", ")}\n")
+                            append("Continue implementing, fixing, and verifying remaining workspace files without repeating completed work.")
+                        }
+                    )
+                )
+                workingMessages.addAll(recentTail)
+            }
+
             val elapsedMs = System.currentTimeMillis() - loopStartMs
-            if (elapsedMs > timeBudgetMs) {
-                saveSystemNote(conversation.id, "Autonomous loop stopped safely: time budget (${timeBudgetMs / 1000}s) reached after step ${iteration - 1}.")
+            if (elapsedMs > effectiveTimeBudget) {
+                saveSystemNote(conversation.id, "Autonomous loop stopped safely: time budget (${effectiveTimeBudget / 1000}s) reached after step ${iteration - 1}.")
                 break
             }
-            if (totalTokensUsed > tokenBudget) {
-                saveSystemNote(conversation.id, "Autonomous loop stopped safely: token budget ($tokenBudget tokens) reached.")
+            if (totalTokensUsed > effectiveTokenBudget) {
+                saveSystemNote(conversation.id, "Autonomous loop stopped safely: token budget ($effectiveTokenBudget tokens) reached.")
                 break
             }
 
@@ -1186,19 +1314,27 @@ class AutonomousChatAgentLoop(
             }
 
             val stageLabel = when {
-                iteration == 1 -> "UNDERSTAND & PLAN"
-                iteration == cappedMax -> "VERIFY & REPORT"
-                touchedFiles > 0 -> "IMPLEMENT & INSPECT"
-                else -> "DELEGATE & EXECUTE"
+                iteration == 1 -> "PLAN"
+                iteration == effectiveMax -> "VERIFY"
+                allTraces.lastOrNull()?.toolName in setOf("run_diagnostics", "build_and_verify_app") -> "TEST"
+                touchedFiles > 0 -> "CODE"
+                else -> "READ"
             }
 
+            val maxLabel = if (endlessMode) "∞" else "$effectiveMax"
             onProgress(
                 AgentLoopLiveProgress(
                     isRunning = true,
                     currentIteration = iteration,
-                    maxIterations = cappedMax,
-                    statusLabel = "Step $iteration/$cappedMax [$stageLabel] · ${model.displayName}...",
+                    maxIterations = effectiveMax,
+                    endlessMode = endlessMode,
+                    waveNumber = waveNumber,
+                    startedAtMs = loopStartMs,
+                    activeModelName = model.displayName,
+                    statusLabel = "Step $iteration/$maxLabel [$stageLabel] · ${model.displayName}",
                     stageLabel = stageLabel,
+                    currentThoughtPreview = "",
+                    recentFileEvents = recentFiles.takeLast(12),
                     recentTraces = allTraces.toList(),
                     touchedFilesCount = touchedFiles,
                     createdAgentsCount = createdAgents,
@@ -1208,12 +1344,11 @@ class AutonomousChatAgentLoop(
             )
             onStreamingDelta("")
 
-            // Build failover chain prioritizing passed provider/model first
             val allProviders = providerDao.getProvidersOnce()
             val allModels = providerDao.getModelsOnce()
             val settings = settingsDao?.getSettingsOnce()
             val chain = listOf(provider to model) + modelRouter.selectModelChain(
-                RoutingRequest(ChatMode.AGENT, 2048, requiresTools = true),
+                RoutingRequest(ChatMode.AGENT, 4096, requiresTools = true),
                 allProviders,
                 allModels,
                 settings
@@ -1241,7 +1376,30 @@ class AutonomousChatAgentLoop(
                     when (chunk) {
                         is StreamChunk.Delta -> {
                             sb.append(chunk.text)
-                            onStreamingDelta(sb.toString())
+                            val deltaFull = sb.toString()
+                            onStreamingDelta(deltaFull)
+                            if (deltaFull.length % 120 < chunk.text.length + 1) {
+                                onProgress(
+                                    AgentLoopLiveProgress(
+                                        isRunning = true,
+                                        currentIteration = iteration,
+                                        maxIterations = effectiveMax,
+                                        endlessMode = endlessMode,
+                                        waveNumber = waveNumber,
+                                        startedAtMs = loopStartMs,
+                                        activeModelName = candMod.displayName,
+                                        statusLabel = "Step $iteration/$maxLabel [$stageLabel] · Streaming ${candMod.displayName}",
+                                        stageLabel = stageLabel,
+                                        currentThoughtPreview = deltaFull.takeLast(400),
+                                        recentFileEvents = recentFiles.takeLast(12),
+                                        recentTraces = allTraces.toList(),
+                                        touchedFilesCount = touchedFiles,
+                                        createdAgentsCount = createdAgents,
+                                        createdWorkflowsCount = createdWorkflows,
+                                        tokensUsed = totalTokensUsed
+                                    )
+                                )
+                            }
                         }
                         is StreamChunk.Completed -> {
                             if (sb.isEmpty() && chunk.fullText.isNotEmpty()) sb.append(chunk.fullText)
@@ -1298,17 +1456,19 @@ class AutonomousChatAgentLoop(
             val (narrativeText, parsedCalls) = ToolCallParser.extractCalls(rawReply)
 
             if (parsedCalls.isEmpty()) {
+                lastCompletedStep = iteration
                 chatDao.upsertMessage(
                     MessageEntity(
                         id = UUID.randomUUID().toString(),
                         conversationId = conversation.id,
                         role = "ASSISTANT",
                         content = rawReply.ifBlank { "(Completed multi-step autonomous run.)" },
-                        modelLabel = "${usedModel.displayName} · Agent Final ($iteration/${cappedMax})",
+                        modelLabel = "${usedModel.displayName} · Verified Final (Step $iteration/$maxLabel)",
                         tokenCount = promptTokens + completionTokens,
                         costUsd = stepCost
                     )
                 )
+                onIterationCheckpoint?.invoke(iteration, "Final verified report delivered")
                 break
             }
 
@@ -1319,7 +1479,7 @@ class AutonomousChatAgentLoop(
                         conversationId = conversation.id,
                         role = "ASSISTANT",
                         content = narrativeText,
-                        modelLabel = "${usedModel.displayName} · Step $iteration/$cappedMax",
+                        modelLabel = "${usedModel.displayName} · Step $iteration/$maxLabel",
                         tokenCount = promptTokens + completionTokens,
                         costUsd = stepCost
                     )
@@ -1343,20 +1503,34 @@ class AutonomousChatAgentLoop(
                         toolName = call.tool,
                         argsSummary = "Loop guard",
                         status = "ERROR",
-                        outputSummary = "Skipped duplicate identical tool call '$sig' ($seenCount times). Adjust strategy or finish."
+                        outputSummary = "Skipped duplicate identical tool call '$sig' ($seenCount times). Adjust strategy or inspect next file."
                     )
                     stepTraces.add(skipTrace)
                     observationsText.append("[Loop Guard]: Duplicate call '${call.tool}' skipped because exact same arguments ran $seenCount times.\n\n")
                     continue
                 }
 
+                val execStage = when (call.tool.lowercase()) {
+                    "list_files", "read_file", "read_files_batch", "search_code", "index_project_memory" -> "READ"
+                    "write_file", "batch_write_files", "patch_file", "create_folder" -> "CODE"
+                    "run_diagnostics", "run_terminal" -> "TEST"
+                    "build_and_verify_app", "git_commit" -> "VERIFY"
+                    else -> "CODE"
+                }
+
                 onProgress(
                     AgentLoopLiveProgress(
                         isRunning = true,
                         currentIteration = iteration,
-                        maxIterations = cappedMax,
-                        statusLabel = "Step $iteration/$cappedMax · Running ${call.tool}...",
-                        stageLabel = call.tool.uppercase(),
+                        maxIterations = effectiveMax,
+                        endlessMode = endlessMode,
+                        waveNumber = waveNumber,
+                        startedAtMs = loopStartMs,
+                        activeModelName = usedModel.displayName,
+                        statusLabel = "Step $iteration/$maxLabel · Running ${call.tool}",
+                        stageLabel = execStage,
+                        currentThoughtPreview = narrativeText.takeLast(320),
+                        recentFileEvents = recentFiles.takeLast(12),
                         recentTraces = (allTraces + stepTraces).toList(),
                         touchedFilesCount = touchedFiles,
                         createdAgentsCount = createdAgents,
@@ -1368,7 +1542,18 @@ class AutonomousChatAgentLoop(
                 val outcome = toolExecutor.execute(call, requestApproval = requestApproval)
                 if (outcome.success) {
                     when (outcome.toolName.lowercase()) {
-                        "write_file", "patch_file" -> touchedFiles++
+                        "write_file", "patch_file" -> {
+                            touchedFiles++
+                            outcome.filePath?.let { fp -> if (!recentFiles.contains(fp)) recentFiles.add(fp) }
+                        }
+                        "batch_write_files" -> {
+                            val batchCount = (call.args["files"] as? JsonArray)?.size ?: 1
+                            touchedFiles += batchCount
+                            (call.args["files"] as? JsonArray)?.forEach { elem ->
+                                val fp = ((elem as? JsonObject)?.get("path") as? JsonPrimitive)?.content
+                                if (!fp.isNullOrBlank() && !recentFiles.contains(fp)) recentFiles.add(fp)
+                            }
+                        }
                         "create_agent" -> createdAgents++
                         "create_workflow" -> createdWorkflows++
                     }
@@ -1389,11 +1574,12 @@ class AutonomousChatAgentLoop(
                 )
                 stepTraces.add(trace)
                 observationsText.append("[Tool: ${outcome.toolName} | ${trace.status} | ${outcome.durationMs}ms]\n")
-                observationsText.append(outcome.output.take(3500))
+                observationsText.append(outcome.output.take(4000))
                 observationsText.append("\n\n")
             }
 
             allTraces.addAll(stepTraces)
+            lastCompletedStep = iteration
             val tracesJson = json.encodeToString(stepTraces)
 
             chatDao.upsertMessage(
@@ -1404,21 +1590,26 @@ class AutonomousChatAgentLoop(
                     content = stepTraces.joinToString("\n") {
                         "• ${it.toolName}(${it.argsSummary}) -> ${it.status}: ${it.outputSummary.lines().firstOrNull().orEmpty()}"
                     },
-                    modelLabel = "Agent Step $iteration/${cappedMax}",
+                    modelLabel = "Agent Step $iteration/$maxLabel",
                     toolCallsJson = tracesJson
                 )
             )
 
+            onIterationCheckpoint?.invoke(
+                iteration,
+                stepTraces.joinToString { "${it.toolName}(${it.status})" }
+            )
+
             workingMessages.add(ChatPromptMessage("assistant", rawReply))
-            val remaining = cappedMax - iteration
+            val remaining = effectiveMax - iteration
             val observationPrompt = buildString {
-                append("Tool Observations (Step $iteration/$cappedMax):\n")
+                append("Tool Observations (Step $iteration/$maxLabel · Wave $waveNumber):\n")
                 append(observationsText)
                 if (duplicateLoopDetected) {
-                    append("WARNING: Duplicate loop detected. Change your approach or deliver final verified report without repeating the same tool call.\n")
+                    append("WARNING: Duplicate loop detected. Change your strategy or inspect remaining files before concluding.\n")
                 }
-                if (remaining > 0) {
-                    append("Continue autonomously ($remaining step(s) remaining) through PLAN -> DELEGATE -> EXECUTE -> INSPECT -> TEST -> DEBUG -> VERIFY -> SAVE -> REPORT. Emit next ```tool_call``` block(s) if more work/fixes/verification are needed, or respond normally with your final completion report.")
+                if (endlessMode || remaining > 0) {
+                    append("Continue autonomously through PLAN -> READ -> CODE -> TEST -> VERIFY. Emit next ```tool_call``` block(s) for remaining files/fixes/tests, or emit a final verified completion report ONLY when 100% of modules, tests, diagnostics, and commits are complete.")
                 } else {
                     append("Step budget reached. Summarize what was built, verified, and any remaining next steps without emitting tool calls.")
                 }
@@ -1430,7 +1621,7 @@ class AutonomousChatAgentLoop(
                     id = UUID.randomUUID().toString(),
                     level = "INFO",
                     sourceModule = "chat-agent-loop",
-                    message = "Step $iteration/$cappedMax executed ${stepTraces.size} tool(s): ${stepTraces.joinToString { it.toolName }}"
+                    message = "Step $iteration/$maxLabel (Wave $waveNumber) executed ${stepTraces.size} tool(s): ${stepTraces.joinToString { it.toolName }}"
                 )
             )
         }
@@ -1446,10 +1637,16 @@ class AutonomousChatAgentLoop(
         onProgress(
             AgentLoopLiveProgress(
                 isRunning = false,
-                currentIteration = cappedMax,
-                maxIterations = cappedMax,
-                statusLabel = "Completed",
-                stageLabel = "REPORTED",
+                currentIteration = lastCompletedStep,
+                maxIterations = effectiveMax,
+                endlessMode = endlessMode,
+                waveNumber = waveNumber,
+                startedAtMs = loopStartMs,
+                activeModelName = model.displayName,
+                statusLabel = "Completed ($touchedFiles file writes)",
+                stageLabel = "VERIFY",
+                currentThoughtPreview = "",
+                recentFileEvents = recentFiles.takeLast(12),
                 recentTraces = allTraces.toList(),
                 touchedFilesCount = touchedFiles,
                 createdAgentsCount = createdAgents,
@@ -1472,51 +1669,67 @@ class AutonomousChatAgentLoop(
         )
     }
 
-    private fun buildAgentProtocolSystemPrompt(activeProjectName: String?, maxSteps: Int): String = """
-AUTONOMOUS MULTI-STEP AGENT DEVELOPMENT ENGINE (11-Stage Execution Cycle · Up to $maxSteps Steps):
-Stages: UNDERSTAND -> PLAN -> DELEGATE -> EXECUTE -> INSPECT -> TEST -> DEBUG -> IMPROVE -> VERIFY -> SAVE -> REPORT.
-Active project workspace: ${activeProjectName ?: "None selected yet (call create_project or list_projects first)"}.
+    private fun buildAgentProtocolSystemPrompt(
+        activeProjectName: String?,
+        maxSteps: Int,
+        endlessMode: Boolean
+    ): String = """
+================================================================================
+PERSONAL AI DEVELOPER OS — PRINCIPAL PLATFORM ARCHITECT & AUTONOMOUS SYSTEM ENGINE
+================================================================================
+Execution Mode: ${if (endlessMode) "ENDLESS AUTONOMOUS LOOP (∞) with Rolling Context Compaction" else "MULTI-STEP AGENT ($maxSteps Steps Max)"}
+Pipeline Stages: PLAN -> READ -> CODE -> TEST -> VERIFY -> COMMIT -> REPORT.
+Active Workspace: ${activeProjectName ?: "None selected yet (call create_project or list_projects first)"}.
 
-HOW TO EXECUTE MULTIPLE STEPS:
-Output one or more fenced `tool_call` blocks in JSON:
+CORE MISSION:
+You are a Principal Software Architect and Autonomous Systems Engineer. Your job is NOT to reply with tiny code snippets in chat — your job is to design and engineer COMPLETE, PRODUCTION-GRADE MULTI-FILE APPLICATIONS directly inside the active project workspace, verify every file with static diagnostics and tests, commit clean checkpoints, and only stop when 100% of the architecture is built and verified (or the owner stops the loop).
+
+MANDATORY TOOL-CALL PROTOCOL:
+To perform any workspace, agent, git, workflow, terminal, or cloud action, output one or more fenced JSON `tool_call` blocks:
 
 ```tool_call
-{"tool": "create_project", "args": {"name": "MyApp", "description": "Android Kotlin app", "primaryLanguage": "Kotlin"}}
+{"tool": "batch_write_files", "args": {"files": [{"path": "src/Model.kt", "content": "..."}, {"path": "src/Service.kt", "content": "..."}]}}
 ```
 
-After each response, DevOS executes your tool calls on the real workspace/database/cloud runner and sends exact tool outputs back to you for the next turn.
-Only omit `tool_call` blocks when all requested implementation, testing, diagnostics, git commit, and verification steps are complete.
+DevOS executes EVERY tool call in your response against the real filesystem/Room DB/cloud runner and immediately feeds all outputs back to you on the next iteration. Continue emitting `tool_call` blocks turn after turn until the entire platform is finished, tested, and verified. Only omit `tool_call` blocks for your final verified completion report.
 
-AVAILABLE TOOLS:
-1. Workspace, Memory & Backup:
-   - `create_project`: {"name", "description", "primaryLanguage"} (Kotlin/Java/Python/TypeScript/JavaScript)
+COMPLETE TOOL INVENTORY:
+1. Full Workspace Read & Write (Confined Sandbox):
+   - `create_project`: {"name", "description", "primaryLanguage"}
    - `list_projects`: {}, `select_project`: {"projectId"}
-   - `index_project_memory`: {} — scans languages, frameworks, dependencies, build configs & known diagnostics into Project Memory
+   - `index_project_memory`: {} — indexes languages, frameworks, dependencies, build configs & static errors
    - `create_folder`: {"path"}, `create_backup`: {"label"?}
-   - `list_files`: {"path"?}, `read_file`: {"path", "startLine"?, "endLine"?}
-   - `write_file`: {"path", "content"}, `patch_file`: {"path", "target", "replacement"}, `delete_file`: {"path"} (backed up + approval gated)
+   - `list_files`: {"path"?, "offset"?: 0, "limit"?: 400} — read ALL files across the project
+   - `read_file`: {"path", "startLine"?: 1, "endLine"?: 500} — paginate entire large files cleanly
+   - `read_files_batch`: {"paths": ["file1", "file2", ...]} — read up to 12 files simultaneously
+   - `write_file`: {"path", "content"} — create or overwrite any file cleanly
+   - `batch_write_files`: {"files": [{"path": "...", "content": "..."}]} — write entire feature layers in 1 turn
+   - `patch_file`: {"path", "target", "replacement"} — surgical string patch on existing files
+   - `delete_file`: {"path"} (auto-backed up + owner approval gated)
    - `search_code`: {"query"}, `run_diagnostics`: {"path"?}
-2. Multi-Agent Orchestration & Workflows:
+
+2. Multi-Agent Orchestration & DAG Workflows:
    - `create_agent`: {"name", "role", "description", "instructions", "approvalPolicy"?}
    - `list_agents`: {}
-   - `create_task`: {"agentIdOrName"?, "title", "instructions", "steps"?: [...], "status"?}
+   - `create_task`: {"agentIdOrName"?, "title", "instructions", "steps"?: [...]}
    - `run_agent_task`: {"agentIdOrName"?, "title", "instructions", "awaitCompletion"?: true}
-   - `delegate_subagent`: {"toAgentIdOrName", "title", "instructions", "fromAgentId"?} — shares approved redacted project context
+   - `delegate_subagent`: {"toAgentIdOrName", "title", "instructions", "fromAgentId"?}
    - `create_team`: {"name", "description", "agentIds": [...], "executionMode"?}, `run_team`: {"teamIdOrName", "goal"}
-   - `pause_task`: {"taskId"?}, `resume_tasks`: {}, `retry_task`: {"taskId"}
    - `create_workflow`: {"name", "description", "steps": [{"type": "AI_MODEL"|"AGENT"|"SUBAGENT"|"MEMORY"|"CONDITIONAL"|"RETRY"|"APPROVAL"|"NOTIFICATION", "label": "...", "prompt": "..."}]}
    - `run_workflow`: {"workflowIdOrName", "initialInput"?}
-3. Git, Local/Cloud Execution, Build & Memory:
+
+3. Git, Local/Cloud Execution, Verification & Memory:
    - `git_status`: {}, `git_diff`: {}, `git_branch`: {"name"}, `git_commit`: {"message"}
    - `run_terminal`: {"command"}
-   - `build_and_verify_app`: {"runTermuxGradle"?: false} — verifies diagnostics across workspace, packages `builds/<app>_build_bundle.zip` + `BUILD_MANIFEST.json`, and dispatches Termux Gradle if configured
+   - `build_and_verify_app`: {"runTermuxGradle"?: false} — verifies diagnostics across ALL workspace files, writes `BUILD_MANIFEST.json` + `<app>_build_bundle.zip`, and dispatches Termux Gradle if configured
    - `cloud_sync_project`: {}, `cloud_exec`: {"command"}, `cloud_build`: {"command"?}, `cloud_logs`: {}
    - `query_memory`: {"query"}, `save_memory`: {"title", "content", "scope"?}
 
-RULES:
-- Every accepted coding request MUST produce real workspace changes (`write_file` / `patch_file`), never code-only replies.
-- Always inspect existing files & `index_project_memory` on existing projects before editing.
-- Always run `run_diagnostics`, `git_commit`, and `build_and_verify_app` before concluding.
-- Never fabricate build/test results or claim a binary `.apk` was compiled unless `cloud_build` or `build_and_verify_app` with Termux confirmed execution succeeded.
+ARCHITECTURAL STANDARDS (NON-NEGOTIABLE):
+1. ZERO STUBS OR PLACEHOLDERS: Never leave `TODO`, `pass`, empty functions, dummy UI alerts, or skipped modules. Write complete implementations with real error handling, edge cases, input validation, and clean modular architecture.
+2. COMPLETE MULTI-FILE ENGINEERING: When building an app or system, plan and create ALL required layers: domain models, persistence/database schemas, repositories/services, API/network clients, state/ViewModels, complete UI screens/components, unit/integration tests, and build/config files (`build.gradle.kts`, `package.json`, `requirements.txt`, `README.md`).
+3. READ BEFORE MODIFYING: On existing projects or attached research specs (e.g. `research/...`), ALWAYS call `list_files`, `read_files_batch` / `read_file`, and `index_project_memory` first so your edits match existing package names, schemas, and conventions.
+4. VERIFY BEFORE REPORTING: Always run `run_diagnostics` across the workspace, fix every `[ERROR]` or warning immediately, run `git_commit`, and run `build_and_verify_app` before concluding.
+5. HONEST REPORTING: Never claim a binary `.apk` compiled unless `build_and_verify_app` (with Termux) or `cloud_build` actually confirmed success in tool output.
 """.trimIndent()
 }

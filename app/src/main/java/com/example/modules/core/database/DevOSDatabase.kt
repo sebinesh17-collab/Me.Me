@@ -39,9 +39,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CloudWorkspaceEntity::class,
         CloudExecutionLogEntity::class,
         ProjectMemoryProfileEntity::class,
-        WorkflowScheduleEntity::class
+        WorkflowScheduleEntity::class,
+        QueuedPromptEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class DevOSDatabase : RoomDatabase() {
@@ -132,13 +133,40 @@ abstract class DevOSDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `user_settings` ADD COLUMN `allowLowBatteryExecution` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `user_settings` ADD COLUMN `endlessModeDefault` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `queued_prompts` (
+                        `id` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `projectId` TEXT,
+                        `title` TEXT NOT NULL,
+                        `promptText` TEXT NOT NULL,
+                        `researchFilePathsJson` TEXT NOT NULL,
+                        `endlessMode` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `currentIteration` INTEGER NOT NULL,
+                        `lastStepSummary` TEXT NOT NULL,
+                        `error` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun build(context: Context): DevOSDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 DevOSDatabase::class.java,
                 "devos_workstation.db"
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
         }
 

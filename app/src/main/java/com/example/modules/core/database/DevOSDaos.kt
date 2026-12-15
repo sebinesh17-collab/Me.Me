@@ -88,6 +88,21 @@ interface ChatDao {
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesForConversation(conversationId: String)
+
+    @Query("SELECT * FROM queued_prompts ORDER BY createdAt ASC")
+    fun observeQueuedPrompts(): Flow<List<QueuedPromptEntity>>
+
+    @Query("SELECT * FROM queued_prompts WHERE status IN ('QUEUED', 'RUNNING', 'PAUSED') ORDER BY createdAt ASC")
+    suspend fun getPendingQueuedPromptsOnce(): List<QueuedPromptEntity>
+
+    @Query("SELECT * FROM queued_prompts WHERE id = :id")
+    suspend fun getQueuedPrompt(id: String): QueuedPromptEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertQueuedPrompt(prompt: QueuedPromptEntity)
+
+    @Query("DELETE FROM queued_prompts WHERE id = :id")
+    suspend fun deleteQueuedPrompt(id: String)
 }
 
 @Dao

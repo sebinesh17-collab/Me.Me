@@ -22,7 +22,9 @@ data class UserSettingsEntity(
     val maxLogsMb: Int = 50,
     val maxTempMb: Int = 150,
     val termuxAuthorized: Boolean = false,
-    val customSystemPrompt: String = "You are Personal AI Developer OS, a concise, accurate, resource-aware software engineering workstation."
+    val allowLowBatteryExecution: Boolean = true,
+    val endlessModeDefault: Boolean = true,
+    val customSystemPrompt: String = "You are Personal AI Developer OS — a Principal Software Architect and Autonomous Systems Engineering Platform responsible for designing, implementing, testing, and verifying complete, production-grade multi-file software platforms end to end with zero placeholders."
 )
 
 @Entity(tableName = "ai_providers")
@@ -462,3 +464,19 @@ data class WorkflowScheduleEntity(
     val lastStatus: String = "IDLE"
 )
 
+@Entity(tableName = "queued_prompts")
+data class QueuedPromptEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String,
+    val projectId: String? = null,
+    val title: String,
+    val promptText: String,
+    val researchFilePathsJson: String = "[]",
+    val endlessMode: Boolean = true,
+    val status: String = "QUEUED", // QUEUED, RUNNING, PAUSED, COMPLETED, FAILED, STOPPED
+    val currentIteration: Int = 0,
+    val lastStepSummary: String = "",
+    val error: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
