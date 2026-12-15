@@ -28,7 +28,8 @@ class DevOSApplication : Application() {
         appScope.launch {
             runCatching {
                 val pending = container.database.chatDao().getPendingQueuedPromptsOnce()
-                if (pending.isNotEmpty()) {
+                val sessions = container.database.executionDao().getRecoverableSessionsOnce()
+                if (pending.isNotEmpty() || sessions.isNotEmpty()) {
                     val settings = container.database.settingsDao().getSettingsOnce()
                     AgentBackgroundWorker.enqueueQueuedRecovery(
                         context = this@DevOSApplication,

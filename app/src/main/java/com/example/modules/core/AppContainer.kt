@@ -12,6 +12,15 @@ import com.example.modules.chat.ChatToolExecutor
 import com.example.modules.cloud.CloudWorkspaceManager
 import com.example.modules.core.database.DevOSDatabase
 import com.example.modules.core.database.UserSettingsEntity
+import com.example.modules.engine.AgentSpawner
+import com.example.modules.engine.AutonomousExecutionEngine
+import com.example.modules.engine.ErrorRecoveryEngine
+import com.example.modules.engine.ExecutionMonitor
+import com.example.modules.engine.ExecutionStateManager
+import com.example.modules.engine.ModelRequestManager
+import com.example.modules.engine.ProjectCompletionVerifier
+import com.example.modules.engine.TaskDecompositionEngine
+import com.example.modules.engine.ToolExecutionManager
 import com.example.modules.git.GitHubApiClient
 import com.example.modules.git.LocalGitWorkspaceEngine
 import com.example.modules.mcp.McpClientManager
@@ -130,6 +139,41 @@ class AppContainer(val context: Context) {
         cloudManager = cloudWorkspaceManager
     )
 
+    val toolExecutionManager = ToolExecutionManager(
+        chatToolExecutor = chatToolExecutor,
+        agentOrchestrator = agentOrchestrator
+    ).also {
+        agentOrchestrator.attachToolExecutionManager(it)
+    }
+
+    val executionStateManager = ExecutionStateManager(database.executionDao())
+    val taskDecompositionEngine = TaskDecompositionEngine(aiProviderClient)
+    val agentSpawner = AgentSpawner(database.agentDao())
+    val modelRequestManager = ModelRequestManager(aiProviderClient, modelRouter, database.aiProviderDao())
+    val errorRecoveryEngine = ErrorRecoveryEngine()
+    val projectCompletionVerifier = ProjectCompletionVerifier(projectManager)
+    val executionMonitor = ExecutionMonitor()
+
+    val autonomousExecutionEngine = AutonomousExecutionEngine(
+        stateManager = executionStateManager,
+        decompositionEngine = taskDecompositionEngine,
+        agentSpawner = agentSpawner,
+        toolExecutionManager = toolExecutionManager,
+        modelRequestManager = modelRequestManager,
+        errorRecoveryEngine = errorRecoveryEngine,
+        completionVerifier = projectCompletionVerifier,
+        executionMonitor = executionMonitor,
+        chatDao = database.chatDao(),
+        providerDao = database.aiProviderDao(),
+        projectDao = database.projectDao(),
+        settingsDao = database.settingsDao(),
+        telemetryDao = database.memoryAndTelemetryDao(),
+        projectManager = projectManager,
+        resourcePolicyEngine = resourcePolicyEngine,
+        agentOrchestrator = agentOrchestrator,
+        modelRouter = modelRouter
+    )
+
     val autonomousChatAgentLoop = AutonomousChatAgentLoop(
         aiClient = aiProviderClient,
         chatDao = database.chatDao(),
@@ -140,7 +184,8 @@ class AppContainer(val context: Context) {
         toolExecutor = chatToolExecutor,
         modelRouter = modelRouter,
         settingsDao = database.settingsDao(),
-        projectManager = projectManager
+        projectManager = projectManager,
+        executionEngine = autonomousExecutionEngine
     )
 
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

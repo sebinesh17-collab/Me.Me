@@ -34,6 +34,18 @@ data class ChatPromptMessage(
     val imageBase64List: List<String> = emptyList()
 )
 
+data class ProviderToolSpec(
+    val name: String,
+    val description: String,
+    val parametersJsonSchema: String
+)
+
+data class NativeToolCall(
+    val id: String,
+    val name: String,
+    val argumentsJson: String
+)
+
 sealed class StreamChunk {
     data class Delta(val text: String) : StreamChunk()
     data class Completed(
@@ -41,7 +53,9 @@ sealed class StreamChunk {
         val promptTokens: Int,
         val completionTokens: Int,
         val latencyMs: Long,
-        val rateLimitRemaining: Int?
+        val rateLimitRemaining: Int?,
+        val nativeToolCalls: List<NativeToolCall> = emptyList(),
+        val finishReason: String? = null
     ) : StreamChunk()
     data class Error(val message: String, val httpCode: Int? = null) : StreamChunk()
 }
@@ -59,31 +73,36 @@ class AIProviderClient(
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    private fun JSONObject.optSafeString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        return optString(key, "").takeUnless { it == "null" } ?: ""
+    }
+
     fun defaultModelsForProvider(providerId: String, type: ProviderType): List<AIModelEntity> {
         return when (type) {
             ProviderType.OPENAI -> listOf(
-                AIModelEntity("${providerId}_gpt4o", providerId, "gpt-4o", "GPT-4o", 128000, 4096, true, true, true, 0.0025, 0.01, "BALANCED"),
-                AIModelEntity("${providerId}_gpt4omini", providerId, "gpt-4o-mini", "GPT-4o Mini", 128000, 4096, true, true, true, 0.00015, 0.0006, "FAST"),
-                AIModelEntity("${providerId}_o3mini", providerId, "o3-mini", "o3-mini", 200000, 16384, false, true, true, 0.0011, 0.0044, "CODING")
+                AIModelEntity("${providerId}_gpt4o", providerId, "gpt-4o", "GPT-4o", 128000, 16384, true, true, true, 0.0025, 0.01, "BALANCED"),
+                AIModelEntity("${providerId}_gpt4omini", providerId, "gpt-4o-mini", "GPT-4o Mini", 128000, 16384, true, true, true, 0.00015, 0.0006, "FAST"),
+                AIModelEntity("${providerId}_o3mini", providerId, "o3-mini", "o3-mini", 200000, 16384, false, true, true, 0.0011, 0.0044, "REASONING")
             )
             ProviderType.ANTHROPIC -> listOf(
-                AIModelEntity("${providerId}_sonnet", providerId, "claude-3-7-sonnet-latest", "Claude 3.7 Sonnet", 200000, 8192, true, true, true, 0.003, 0.015, "CODING"),
+                AIModelEntity("${providerId}_sonnet", providerId, "claude-3-7-sonnet-latest", "Claude 3.7 Sonnet", 200000, 16384, true, true, true, 0.003, 0.015, "CODING"),
                 AIModelEntity("${providerId}_haiku", providerId, "claude-3-5-haiku-latest", "Claude 3.5 Haiku", 200000, 8192, true, true, true, 0.0008, 0.004, "FAST")
             )
             ProviderType.GEMINI -> listOf(
-                AIModelEntity("${providerId}_gem25flash", providerId, "gemini-2.5-flash", "Gemini 2.5 Flash", 1048576, 8192, true, true, true, 0.00015, 0.0006, "FAST"),
-                AIModelEntity("${providerId}_gem25pro", providerId, "gemini-2.5-pro", "Gemini 2.5 Pro", 1048576, 8192, true, true, true, 0.00125, 0.005, "REASONING")
+                AIModelEntity("${providerId}_gem25flash", providerId, "gemini-2.5-flash", "Gemini 2.5 Flash", 1048576, 16384, true, true, true, 0.00015, 0.0006, "FAST"),
+                AIModelEntity("${providerId}_gem25pro", providerId, "gemini-2.5-pro", "Gemini 2.5 Pro", 1048576, 16384, true, true, true, 0.00125, 0.005, "REASONING")
             )
             ProviderType.NVIDIA -> listOf(
-                AIModelEntity("${providerId}_llama33", providerId, "meta/llama-3.3-70b-instruct", "Llama 3.3 70B (NIM)", 128000, 4096, false, true, true, 0.0, 0.0, "CODING"),
-                AIModelEntity("${providerId}_deepseek", providerId, "deepseek-ai/deepseek-r1", "DeepSeek R1 (NIM)", 64000, 4096, false, false, true, 0.0, 0.0, "REASONING")
+                AIModelEntity("${providerId}_llama33", providerId, "meta/llama-3.3-70b-instruct", "Llama 3.3 70B (NIM)", 128000, 8192, false, true, true, 0.0, 0.0, "CODING"),
+                AIModelEntity("${providerId}_deepseek", providerId, "deepseek-ai/deepseek-r1", "DeepSeek R1 (NIM)", 64000, 8192, false, false, true, 0.0, 0.0, "REASONING")
             )
             ProviderType.OPENROUTER -> listOf(
-                AIModelEntity("${providerId}_or_qwen", providerId, "qwen/qwen-2.5-coder-32b-instruct", "Qwen 2.5 Coder 32B", 32768, 4096, false, true, true, 0.0002, 0.0002, "CODING"),
-                AIModelEntity("${providerId}_or_claude", providerId, "anthropic/claude-3.7-sonnet", "Claude 3.7 Sonnet (OR)", 200000, 8192, true, true, true, 0.003, 0.015, "BALANCED")
+                AIModelEntity("${providerId}_or_qwen", providerId, "qwen/qwen-2.5-coder-32b-instruct", "Qwen 2.5 Coder 32B", 32768, 8192, false, true, true, 0.0002, 0.0002, "CODING"),
+                AIModelEntity("${providerId}_or_claude", providerId, "anthropic/claude-3.7-sonnet", "Claude 3.7 Sonnet (OR)", 200000, 16384, true, true, true, 0.003, 0.015, "BALANCED")
             )
             ProviderType.CUSTOM -> listOf(
-                AIModelEntity("${providerId}_custom_default", providerId, "default-model", "Custom Endpoint Model", 32768, 2048, false, true, true, 0.0, 0.0, "BALANCED")
+                AIModelEntity("${providerId}_custom_default", providerId, "default-model", "Custom Endpoint Model", 32768, 8192, false, true, true, 0.0, 0.0, "BALANCED")
             )
         }
     }
@@ -194,11 +213,11 @@ class AIProviderClient(
                     (0 until methods.length()).any { methods.optString(it) == "generateContent" }
                 }
                 if (!supportsGen) continue
-                val fullName = item.optString("name").removePrefix("models/").trim()
+                val fullName = item.optSafeString("name").removePrefix("models/").trim()
                 if (fullName.isBlank() || fullName.contains("embedding", true)) continue
-                val display = item.optString("displayName").ifBlank { fullName }
+                val display = item.optSafeString("displayName").ifBlank { fullName }
                 val ctx = item.optInt("inputTokenLimit", 128000).coerceAtLeast(4096)
-                val maxOut = item.optInt("outputTokenLimit", 8192).coerceAtLeast(1024)
+                val maxOut = item.optInt("outputTokenLimit", 16384).coerceAtLeast(1024)
                 val lower = fullName.lowercase()
                 val tier = when {
                     lower.contains("pro") || lower.contains("thinking") -> "REASONING"
@@ -225,14 +244,14 @@ class AIProviderClient(
             val arr = obj.optJSONArray("data") ?: obj.optJSONArray("models") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val id = item.optString("id").ifBlank { item.optString("name") }.trim()
+                val id = item.optSafeString("id").ifBlank { item.optSafeString("name") }.trim()
                 if (id.isBlank()) continue
                 val lower = id.lowercase()
                 if (lower.contains("embed") || lower.contains("whisper") || lower.contains("tts") || lower.contains("dall-e") || lower.contains("moderation")) {
                     continue
                 }
-                val display = item.optString("display_name")
-                    .ifBlank { item.optString("name") }
+                val display = item.optSafeString("display_name")
+                    .ifBlank { item.optSafeString("name") }
                     .ifBlank { id }
                 val ctx = item.optInt("context_length", 128000).coerceAtLeast(4096)
                 val tier = when {
@@ -242,6 +261,7 @@ class AIProviderClient(
                     else -> "BALANCED"
                 }
                 val vision = lower.contains("4o") || lower.contains("vision") || lower.contains("claude-3") || lower.contains("claude-4") || lower.contains("gemini") || lower.contains("vl")
+                val toolsSupported = !lower.contains("deepseek-r1")
                 out.add(
                     AIModelEntity(
                         id = "${providerId}_${sanitizeModelId(id)}",
@@ -249,9 +269,9 @@ class AIProviderClient(
                         modelIdentifier = id,
                         displayName = display,
                         contextWindow = ctx,
-                        maxOutputTokens = 8192,
+                        maxOutputTokens = 16384,
                         supportsVision = vision,
-                        supportsTools = true,
+                        supportsTools = toolsSupported,
                         supportsStreaming = true,
                         tier = tier,
                         isEnabled = true
@@ -269,12 +289,13 @@ class AIProviderClient(
         provider: AIProviderEntity,
         model: AIModelEntity,
         messages: List<ChatPromptMessage>,
-        maxTokens: Int = model.maxOutputTokens.coerceAtMost(provider.defaultMaxTokens),
-        temperature: Double = 0.3
+        maxTokens: Int = model.maxOutputTokens.coerceAtMost(provider.defaultMaxTokens.coerceAtLeast(8192)),
+        temperature: Double = 0.25,
+        tools: List<ProviderToolSpec> = emptyList()
     ): Flow<StreamChunk> = flow {
         val apiKey = cryptoManager.decrypt(provider.encryptedApiKey)
         if (apiKey.isBlank() && provider.providerType != ProviderType.CUSTOM.name) {
-            emit(StreamChunk.Error("Missing API key for ${provider.name}. Configure it in Providers."))
+            emit(StreamChunk.Error("Missing API key for ${provider.name}. Configure it in Settings -> AI Providers."))
             return@flow
         }
 
@@ -290,16 +311,17 @@ class AIProviderClient(
         while (attempt < maxAttempts) {
             attempt++
             val start = System.currentTimeMillis()
-            val request = buildRequest(provider, model, apiKey, messages, maxTokens, temperature)
+            val effectiveTools = if (provider.supportsTools && model.supportsTools) tools else emptyList()
+            val request = buildRequest(provider, model, apiKey, messages, maxTokens, temperature, effectiveTools)
             try {
                 client.newCall(request).execute().use { response ->
                     val rateRemaining = response.header("x-ratelimit-remaining-requests")?.toIntOrNull()
                     if (!response.isSuccessful) {
-                        val errBody = response.body?.string()?.take(400).orEmpty()
+                        val errBody = response.body?.string()?.take(500).orEmpty()
                         val err = StreamChunk.Error("HTTP ${response.code} from ${provider.name}: $errBody", response.code)
                         if (response.code in listOf(429, 502, 503, 504) && attempt < maxAttempts) {
                             lastError = err
-                            delay(600L * attempt)
+                            delay(800L * attempt)
                             return@use
                         }
                         emit(err)
@@ -314,20 +336,38 @@ class AIProviderClient(
                     val accumulated = StringBuilder()
                     var promptTokens = estimateTokens(messages.sumOf { it.content.length })
                     var completionTokens = 0
+                    var finishReason: String? = null
+                    val toolAccumulator = LinkedHashMap<Int, ToolCallAccumulator>()
+                    var anthropicCurrentBlockIdx = -1
 
                     if (!provider.supportsStreaming || !model.supportsStreaming) {
                         val raw = body.string()
                         val parsed = parseNonStreaming(provider.providerType, raw)
-                        accumulated.append(parsed.first)
-                        if (parsed.second > 0) promptTokens = parsed.second
-                        completionTokens = if (parsed.third > 0) parsed.third else estimateTokens(accumulated.length)
-                        emit(StreamChunk.Delta(accumulated.toString()))
+                        accumulated.append(parsed.text)
+                        if (parsed.promptTokens > 0) promptTokens = parsed.promptTokens
+                        completionTokens = if (parsed.completionTokens > 0) parsed.completionTokens else estimateTokens(accumulated.length)
+                        finishReason = parsed.finishReason
+                        if (accumulated.isNotEmpty()) emit(StreamChunk.Delta(accumulated.toString()))
+                        val toolList = parsed.toolCalls
+                        val elapsed = System.currentTimeMillis() - start
+                        emit(
+                            StreamChunk.Completed(
+                                fullText = accumulated.toString(),
+                                promptTokens = promptTokens,
+                                completionTokens = completionTokens,
+                                latencyMs = elapsed,
+                                rateLimitRemaining = rateRemaining,
+                                nativeToolCalls = toolList,
+                                finishReason = finishReason
+                            )
+                        )
+                        return@flow
                     } else {
                         BufferedReader(InputStreamReader(body.byteStream())).use { reader ->
                             var line: String?
                             while (reader.readLine().also { line = it } != null) {
                                 val rawLine = line?.trim().orEmpty()
-                                if (rawLine.isEmpty() || rawLine.startsWith(":")) continue
+                                if (rawLine.isEmpty() || rawLine.startsWith(":") || rawLine.startsWith("event:")) continue
                                 if (rawLine == "data: [DONE]") break
                                 val payload = if (rawLine.startsWith("data:")) {
                                     rawLine.removePrefix("data:").trim()
@@ -335,18 +375,35 @@ class AIProviderClient(
                                     rawLine
                                 }
                                 if (payload.isEmpty() || payload == "[DONE]") continue
-                                val deltaResult = parseStreamDelta(provider.providerType, payload)
+                                val deltaResult = parseStreamDelta(
+                                    providerType = provider.providerType,
+                                    payload = payload,
+                                    toolAccumulator = toolAccumulator,
+                                    anthropicBlockIdx = anthropicCurrentBlockIdx
+                                )
+                                anthropicCurrentBlockIdx = deltaResult.nextAnthropicBlockIdx
                                 if (deltaResult.deltaText.isNotEmpty()) {
                                     accumulated.append(deltaResult.deltaText)
                                     emit(StreamChunk.Delta(deltaResult.deltaText))
                                 }
                                 if (deltaResult.promptTokens > 0) promptTokens = deltaResult.promptTokens
                                 if (deltaResult.completionTokens > 0) completionTokens = deltaResult.completionTokens
+                                if (!deltaResult.finishReason.isNullOrBlank()) finishReason = deltaResult.finishReason
                             }
                         }
                     }
 
-                    if (completionTokens == 0) completionTokens = estimateTokens(accumulated.length)
+                    val nativeCalls = toolAccumulator.values
+                        .filter { it.name.isNotBlank() }
+                        .map {
+                            NativeToolCall(
+                                id = it.id.ifBlank { "call_${it.index}" },
+                                name = it.name,
+                                argumentsJson = it.args.toString().ifBlank { "{}" }
+                            )
+                        }
+
+                    if (completionTokens == 0) completionTokens = estimateTokens(accumulated.length + nativeCalls.sumOf { it.argumentsJson.length })
                     val elapsed = System.currentTimeMillis() - start
                     emit(
                         StreamChunk.Completed(
@@ -354,7 +411,9 @@ class AIProviderClient(
                             promptTokens = promptTokens,
                             completionTokens = completionTokens,
                             latencyMs = elapsed,
-                            rateLimitRemaining = rateRemaining
+                            rateLimitRemaining = rateRemaining,
+                            nativeToolCalls = nativeCalls,
+                            finishReason = finishReason
                         )
                     )
                     return@flow
@@ -363,7 +422,7 @@ class AIProviderClient(
                 val err = StreamChunk.Error(t.message ?: "Request failed")
                 if (attempt < maxAttempts) {
                     lastError = err
-                    delay(500L * attempt)
+                    delay(700L * attempt)
                 } else {
                     emit(err)
                     return@flow
@@ -373,13 +432,21 @@ class AIProviderClient(
         lastError?.let { emit(it) }
     }.flowOn(Dispatchers.IO)
 
+    private data class ToolCallAccumulator(
+        val index: Int,
+        var id: String = "",
+        var name: String = "",
+        val args: StringBuilder = StringBuilder()
+    )
+
     private fun buildRequest(
         provider: AIProviderEntity,
         model: AIModelEntity,
         apiKey: String,
         messages: List<ChatPromptMessage>,
         maxTokens: Int,
-        temperature: Double
+        temperature: Double,
+        tools: List<ProviderToolSpec>
     ): Request {
         val cleanBase = provider.baseUrl.trimEnd('/')
         val streaming = provider.supportsStreaming && model.supportsStreaming
@@ -400,6 +467,17 @@ class AIProviderClient(
                     put("stream", streaming)
                     if (systemMsg.isNotBlank()) put("system", systemMsg)
                     put("messages", chatArray)
+                    if (tools.isNotEmpty()) {
+                        val arr = JSONArray()
+                        tools.forEach { t ->
+                            arr.put(JSONObject().apply {
+                                put("name", t.name)
+                                put("description", t.description)
+                                put("input_schema", runCatching { JSONObject(t.parametersJsonSchema) }.getOrDefault(JSONObject().put("type", "object")))
+                            })
+                        }
+                        put("tools", arr)
+                    }
                 }
                 Request.Builder()
                     .url("$cleanBase/messages")
@@ -434,6 +512,18 @@ class AIProviderClient(
                         put("maxOutputTokens", maxTokens)
                         put("temperature", temperature)
                     })
+                    if (tools.isNotEmpty()) {
+                        val decls = JSONArray()
+                        tools.forEach { t ->
+                            decls.put(JSONObject().apply {
+                                put("name", t.name)
+                                put("description", t.description)
+                                val schemaObj = runCatching { JSONObject(t.parametersJsonSchema) }.getOrNull()
+                                if (schemaObj != null) put("parameters", schemaObj)
+                            })
+                        }
+                        put("tools", JSONArray().put(JSONObject().put("functionDeclarations", decls)))
+                    }
                 }
                 val action = if (streaming) "streamGenerateContent?alt=sse" else "generateContent"
                 Request.Builder()
@@ -474,6 +564,21 @@ class AIProviderClient(
                     put("max_tokens", maxTokens)
                     put("temperature", temperature)
                     put("stream", streaming)
+                    if (tools.isNotEmpty()) {
+                        val arr = JSONArray()
+                        tools.forEach { t ->
+                            arr.put(JSONObject().apply {
+                                put("type", "function")
+                                put("function", JSONObject().apply {
+                                    put("name", t.name)
+                                    put("description", t.description)
+                                    put("parameters", runCatching { JSONObject(t.parametersJsonSchema) }.getOrDefault(JSONObject().put("type", "object")))
+                                })
+                            })
+                        }
+                        put("tools", arr)
+                        put("tool_choice", "auto")
+                    }
                 }
                 val builder = Request.Builder()
                     .url("$cleanBase/chat/completions")
@@ -484,47 +589,112 @@ class AIProviderClient(
         }
     }
 
-    private data class ParsedDelta(val deltaText: String, val promptTokens: Int = 0, val completionTokens: Int = 0)
+    private data class ParsedDelta(
+        val deltaText: String,
+        val promptTokens: Int = 0,
+        val completionTokens: Int = 0,
+        val finishReason: String? = null,
+        val nextAnthropicBlockIdx: Int = -1
+    )
 
-    private fun parseStreamDelta(providerType: String, payload: String): ParsedDelta {
+    private fun parseStreamDelta(
+        providerType: String,
+        payload: String,
+        toolAccumulator: MutableMap<Int, ToolCallAccumulator>,
+        anthropicBlockIdx: Int
+    ): ParsedDelta {
         return try {
             val obj = JSONObject(payload)
             when (providerType) {
                 ProviderType.ANTHROPIC.name -> {
-                    val type = obj.optString("type")
+                    val type = obj.optSafeString("type")
                     when (type) {
+                        "content_block_start" -> {
+                            val idx = obj.optInt("index", toolAccumulator.size)
+                            val block = obj.optJSONObject("content_block")
+                            if (block?.optSafeString("type") == "tool_use") {
+                                val acc = toolAccumulator.getOrPut(idx) { ToolCallAccumulator(idx) }
+                                acc.id = block.optSafeString("id")
+                                acc.name = block.optSafeString("name")
+                            }
+                            ParsedDelta("", nextAnthropicBlockIdx = idx)
+                        }
                         "content_block_delta" -> {
-                            val text = obj.optJSONObject("delta")?.optString("text").orEmpty()
-                            ParsedDelta(text)
+                            val idx = obj.optInt("index", anthropicBlockIdx)
+                            val delta = obj.optJSONObject("delta")
+                            val deltaType = delta?.optSafeString("type")
+                            if (deltaType == "input_json_delta") {
+                                val partial = delta.optSafeString("partial_json")
+                                toolAccumulator[idx]?.args?.append(partial)
+                                ParsedDelta("", nextAnthropicBlockIdx = idx)
+                            } else {
+                                val text = delta?.optSafeString("text").orEmpty()
+                                ParsedDelta(text, nextAnthropicBlockIdx = idx)
+                            }
                         }
                         "message_delta" -> {
                             val outTokens = obj.optJSONObject("usage")?.optInt("output_tokens", 0) ?: 0
-                            ParsedDelta("", 0, outTokens)
+                            val stopReason = obj.optJSONObject("delta")?.optSafeString("stop_reason")?.takeIf { it.isNotBlank() }
+                            ParsedDelta("", 0, outTokens, stopReason, anthropicBlockIdx)
                         }
-                        else -> ParsedDelta("")
+                        else -> ParsedDelta("", nextAnthropicBlockIdx = anthropicBlockIdx)
                     }
                 }
                 ProviderType.GEMINI.name -> {
-                    val candidates = obj.optJSONArray("candidates")
-                    val text = candidates?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text")
-                        .orEmpty()
+                    val candidate = obj.optJSONArray("candidates")?.optJSONObject(0)
+                    val finish = candidate?.optSafeString("finishReason")?.takeIf { it.isNotBlank() }
+                    val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
+                    val textBuilder = StringBuilder()
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val part = parts.optJSONObject(i) ?: continue
+                            val isThought = part.optBoolean("thought", false)
+                            val partText = part.optSafeString("text")
+                            if (partText.isNotEmpty() && !isThought) {
+                                textBuilder.append(partText)
+                            }
+                            val fc = part.optJSONObject("functionCall")
+                            if (fc != null) {
+                                val name = fc.optSafeString("name")
+                                val argsStr = fc.optJSONObject("args")?.toString() ?: "{}"
+                                if (name.isNotBlank()) {
+                                    val nextIdx = toolAccumulator.size
+                                    toolAccumulator[nextIdx] = ToolCallAccumulator(
+                                        index = nextIdx,
+                                        id = "gem_call_$nextIdx",
+                                        name = name,
+                                        args = StringBuilder(argsStr)
+                                    )
+                                }
+                            }
+                        }
+                    }
                     val usage = obj.optJSONObject("usageMetadata")
                     val pTokens = usage?.optInt("promptTokenCount", 0) ?: 0
                     val cTokens = usage?.optInt("candidatesTokenCount", 0) ?: 0
-                    ParsedDelta(text, pTokens, cTokens)
+                    ParsedDelta(textBuilder.toString(), pTokens, cTokens, finish)
                 }
                 else -> {
-                    val choices = obj.optJSONArray("choices")
-                    val delta = choices?.optJSONObject(0)?.optJSONObject("delta")
-                    val text = delta?.optString("content").orEmpty()
+                    val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+                    val finish = choice?.optSafeString("finish_reason")?.takeIf { it.isNotBlank() }
+                    val delta = choice?.optJSONObject("delta")
+                    val text = delta?.optSafeString("content").orEmpty()
+                    val tCalls = delta?.optJSONArray("tool_calls")
+                    if (tCalls != null) {
+                        for (i in 0 until tCalls.length()) {
+                            val tc = tCalls.optJSONObject(i) ?: continue
+                            val idx = tc.optInt("index", i)
+                            val acc = toolAccumulator.getOrPut(idx) { ToolCallAccumulator(idx) }
+                            tc.optSafeString("id").takeIf { it.isNotBlank() }?.let { acc.id = it }
+                            val fn = tc.optJSONObject("function")
+                            fn?.optSafeString("name")?.takeIf { it.isNotBlank() }?.let { acc.name = it }
+                            fn?.optSafeString("arguments")?.takeIf { it.isNotEmpty() }?.let { acc.args.append(it) }
+                        }
+                    }
                     val usage = obj.optJSONObject("usage")
                     val pTokens = usage?.optInt("prompt_tokens", 0) ?: 0
                     val cTokens = usage?.optInt("completion_tokens", 0) ?: 0
-                    ParsedDelta(text, pTokens, cTokens)
+                    ParsedDelta(text, pTokens, cTokens, finish)
                 }
             }
         } catch (_: Throwable) {
@@ -532,31 +702,117 @@ class AIProviderClient(
         }
     }
 
-    private fun parseNonStreaming(providerType: String, raw: String): Triple<String, Int, Int> {
+    private data class NonStreamingResult(
+        val text: String,
+        val promptTokens: Int,
+        val completionTokens: Int,
+        val toolCalls: List<NativeToolCall> = emptyList(),
+        val finishReason: String? = null
+    )
+
+    private fun parseNonStreaming(providerType: String, raw: String): NonStreamingResult {
         return try {
             val obj = JSONObject(raw)
             when (providerType) {
                 ProviderType.ANTHROPIC.name -> {
-                    val text = obj.optJSONArray("content")?.optJSONObject(0)?.optString("text").orEmpty()
+                    val arr = obj.optJSONArray("content")
+                    val tb = StringBuilder()
+                    val calls = mutableListOf<NativeToolCall>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val block = arr.optJSONObject(i) ?: continue
+                            when (block.optSafeString("type")) {
+                                "text" -> tb.append(block.optSafeString("text"))
+                                "tool_use" -> {
+                                    calls.add(
+                                        NativeToolCall(
+                                            id = block.optSafeString("id"),
+                                            name = block.optSafeString("name"),
+                                            argumentsJson = block.optJSONObject("input")?.toString() ?: "{}"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                     val u = obj.optJSONObject("usage")
-                    Triple(text, u?.optInt("input_tokens", 0) ?: 0, u?.optInt("output_tokens", 0) ?: 0)
+                    NonStreamingResult(
+                        text = tb.toString(),
+                        promptTokens = u?.optInt("input_tokens", 0) ?: 0,
+                        completionTokens = u?.optInt("output_tokens", 0) ?: 0,
+                        toolCalls = calls,
+                        finishReason = obj.optSafeString("stop_reason").takeIf { it.isNotBlank() }
+                    )
                 }
                 ProviderType.GEMINI.name -> {
-                    val text = obj.optJSONArray("candidates")?.optJSONObject(0)
-                        ?.optJSONObject("content")?.optJSONArray("parts")
-                        ?.optJSONObject(0)?.optString("text").orEmpty()
+                    val candidate = obj.optJSONArray("candidates")?.optJSONObject(0)
+                    val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
+                    val tb = StringBuilder()
+                    val calls = mutableListOf<NativeToolCall>()
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val part = parts.optJSONObject(i) ?: continue
+                            if (!part.optBoolean("thought", false)) {
+                                tb.append(part.optSafeString("text"))
+                            }
+                            val fc = part.optJSONObject("functionCall")
+                            if (fc != null) {
+                                val name = fc.optSafeString("name")
+                                if (name.isNotBlank()) {
+                                    calls.add(
+                                        NativeToolCall(
+                                            id = "gem_${calls.size}",
+                                            name = name,
+                                            argumentsJson = fc.optJSONObject("args")?.toString() ?: "{}"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
                     val u = obj.optJSONObject("usageMetadata")
-                    Triple(text, u?.optInt("promptTokenCount", 0) ?: 0, u?.optInt("candidatesTokenCount", 0) ?: 0)
+                    NonStreamingResult(
+                        text = tb.toString(),
+                        promptTokens = u?.optInt("promptTokenCount", 0) ?: 0,
+                        completionTokens = u?.optInt("candidatesTokenCount", 0) ?: 0,
+                        toolCalls = calls,
+                        finishReason = candidate?.optSafeString("finishReason")?.takeIf { it.isNotBlank() }
+                    )
                 }
                 else -> {
-                    val text = obj.optJSONArray("choices")?.optJSONObject(0)
-                        ?.optJSONObject("message")?.optString("content").orEmpty()
+                    val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+                    val msg = choice?.optJSONObject("message")
+                    val text = msg?.optSafeString("content").orEmpty()
+                    val calls = mutableListOf<NativeToolCall>()
+                    val tCalls = msg?.optJSONArray("tool_calls")
+                    if (tCalls != null) {
+                        for (i in 0 until tCalls.length()) {
+                            val tc = tCalls.optJSONObject(i) ?: continue
+                            val fn = tc.optJSONObject("function") ?: continue
+                            val name = fn.optSafeString("name")
+                            if (name.isNotBlank()) {
+                                calls.add(
+                                    NativeToolCall(
+                                        id = tc.optSafeString("id").ifBlank { "call_$i" },
+                                        name = name,
+                                        argumentsJson = fn.optSafeString("arguments").ifBlank { "{}" }
+                                    )
+                                )
+                            }
+                        }
+                    }
                     val u = obj.optJSONObject("usage")
-                    Triple(text, u?.optInt("prompt_tokens", 0) ?: 0, u?.optInt("completion_tokens", 0) ?: 0)
+                    NonStreamingResult(
+                        text = text,
+                        promptTokens = u?.optInt("prompt_tokens", 0) ?: 0,
+                        completionTokens = u?.optInt("completion_tokens", 0) ?: 0,
+                        toolCalls = calls,
+                        finishReason = choice?.optSafeString("finish_reason")?.takeIf { it.isNotBlank() }
+                    )
                 }
             }
         } catch (_: Throwable) {
-            Triple(raw, 0, 0)
+            NonStreamingResult(raw, 0, 0)
         }
     }
 

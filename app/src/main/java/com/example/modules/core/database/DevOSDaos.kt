@@ -378,3 +378,49 @@ interface CloudDao {
     suspend fun deleteSchedule(id: String)
 }
 
+@Dao
+interface ExecutionDao {
+    @Query("SELECT * FROM execution_sessions ORDER BY updatedAt DESC LIMIT 50")
+    fun observeSessions(): Flow<List<ExecutionSessionEntity>>
+
+    @Query("SELECT * FROM execution_sessions WHERE conversationId = :conversationId ORDER BY updatedAt DESC LIMIT 1")
+    fun observeLatestSessionForConversation(conversationId: String): Flow<ExecutionSessionEntity?>
+
+    @Query("SELECT * FROM execution_sessions WHERE id = :id")
+    suspend fun getSession(id: String): ExecutionSessionEntity?
+
+    @Query("SELECT * FROM execution_sessions WHERE conversationId = :conversationId ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getLatestSessionForConversation(conversationId: String): ExecutionSessionEntity?
+
+    @Query("SELECT * FROM execution_sessions WHERE status IN ('ACTIVE', 'PAUSED') ORDER BY updatedAt DESC")
+    suspend fun getRecoverableSessionsOnce(): List<ExecutionSessionEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSession(session: ExecutionSessionEntity)
+
+    @Query("SELECT * FROM execution_tasks WHERE sessionId = :sessionId ORDER BY sequenceOrder ASC, createdAt ASC")
+    fun observeTasksForSession(sessionId: String): Flow<List<ExecutionTaskEntity>>
+
+    @Query("SELECT * FROM execution_tasks WHERE sessionId = :sessionId ORDER BY sequenceOrder ASC, createdAt ASC")
+    suspend fun getTasksForSessionOnce(sessionId: String): List<ExecutionTaskEntity>
+
+    @Query("SELECT * FROM execution_tasks WHERE id = :id")
+    suspend fun getTask(id: String): ExecutionTaskEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTask(task: ExecutionTaskEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTasks(tasks: List<ExecutionTaskEntity>)
+
+    @Query("SELECT * FROM execution_cycle_logs WHERE sessionId = :sessionId ORDER BY cycleNumber ASC, createdAt ASC")
+    fun observeCycleLogs(sessionId: String): Flow<List<ExecutionCycleLogEntity>>
+
+    @Query("SELECT * FROM execution_cycle_logs WHERE sessionId = :sessionId ORDER BY cycleNumber ASC, createdAt ASC")
+    suspend fun getCycleLogsOnce(sessionId: String): List<ExecutionCycleLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCycleLog(log: ExecutionCycleLogEntity)
+}
+
+

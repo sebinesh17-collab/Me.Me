@@ -38,7 +38,7 @@ data class AIProviderEntity(
     val isEnabled: Boolean = true,
     val timeoutSeconds: Int = 60,
     val maxRetries: Int = 2,
-    val defaultMaxTokens: Int = 2048,
+    val defaultMaxTokens: Int = 8192,
     val supportsStreaming: Boolean = true,
     val supportsTools: Boolean = true,
     val supportsVision: Boolean = false,
@@ -480,3 +480,73 @@ data class QueuedPromptEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "execution_sessions")
+data class ExecutionSessionEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String,
+    val projectId: String? = null,
+    val rootRequest: String,
+    val architectureSummary: String = "",
+    val status: String = "ACTIVE", // ACTIVE, PAUSED, COMPLETED, FAILED, CANCELLED
+    val currentPhase: String = "PLAN", // PLAN, DECOMPOSE, ARCHITECT, SPAWN, EXECUTE, TEST, VERIFY, RECOVER, REPORT
+    val currentCycle: Int = 0,
+    val maxCycles: Int = 200,
+    val endlessMode: Boolean = true,
+    val activeAgentId: String? = null,
+    val activeAgentName: String = "Project Manager Agent",
+    val activeModelName: String = "",
+    val activeToolName: String? = null,
+    val lastCycleSummary: String = "",
+    val nextRecommendedAction: String = "Decompose request into tasks",
+    val lastError: String? = null,
+    val totalTokensUsed: Int = 0,
+    val totalCostUsd: Double = 0.0,
+    val verificationPassed: Boolean = false,
+    val finalReport: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "execution_tasks")
+data class ExecutionTaskEntity(
+    @PrimaryKey val id: String,
+    val sessionId: String,
+    val parentTaskId: String? = null,
+    val sequenceOrder: Int = 0,
+    val title: String,
+    val description: String,
+    val category: String = "DEVELOPMENT",
+    val assignedAgentId: String = "agent_senior_dev",
+    val assignedAgentName: String = "Senior Developer Agent",
+    val dependsOnIdsJson: String = "[]",
+    val targetFilesJson: String = "[]",
+    val status: String = "PENDING", // PENDING, RUNNING, PAUSED, COMPLETED, FAILED, BLOCKED, CANCELLED
+    val retryCount: Int = 0,
+    val maxRetries: Int = 3,
+    val resultSummary: String = "",
+    val errorMessage: String? = null,
+    val verificationNote: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "execution_cycle_logs")
+data class ExecutionCycleLogEntity(
+    @PrimaryKey val id: String,
+    val sessionId: String,
+    val cycleNumber: Int,
+    val phase: String,
+    val agentId: String? = null,
+    val agentName: String,
+    val modelName: String,
+    val toolName: String? = null,
+    val actionSummary: String,
+    val toolResultSummary: String = "",
+    val errorsAndWarnings: String = "",
+    val nextRecommendedAction: String = "",
+    val status: String, // SUCCESS, WARNING, ERROR, RECOVERING, VERIFIED
+    val durationMs: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
+)
+

@@ -314,7 +314,7 @@ fun SettingsScreen(
                             rawApiKey = apiKey,
                             modelId = customModelId,
                             timeoutSec = 60,
-                            maxTokens = 4096,
+                            maxTokens = 8192,
                             supportsStreaming = true,
                             supportsTools = true,
                             supportsVision = true

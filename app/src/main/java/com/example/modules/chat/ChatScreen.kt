@@ -310,23 +310,39 @@ fun ChatScreen(
                 }
             )
 
-            // Google AI Studio-Style Live Execution Inspector Console
-            AnimatedVisibility(visible = state.agentProgress.isRunning) {
+            // Enterprise Live Execution Inspector Console
+            val tel = state.executionTelemetry
+            val showLiveConsole = tel.isRunning || tel.isPaused || state.agentProgress.isRunning
+            AnimatedVisibility(visible = showLiveConsole) {
                 Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                     LiveAIStudioConsoleCard(
-                        stageLabel = state.agentProgress.stageLabel,
-                        activeModelName = state.agentProgress.activeModelName.ifBlank { selectedModelName },
-                        currentIteration = state.agentProgress.currentIteration,
-                        maxIterations = state.agentProgress.maxIterations,
-                        endlessMode = state.agentProgress.endlessMode,
-                        waveNumber = state.agentProgress.waveNumber,
-                        startedAtMs = state.agentProgress.startedAtMs,
-                        tokensUsed = state.agentProgress.tokensUsed,
-                        touchedFilesCount = state.agentProgress.touchedFilesCount,
-                        thoughtPreview = state.agentProgress.currentThoughtPreview.ifBlank { state.streamingBuffer },
-                        recentFiles = state.agentProgress.recentFileEvents,
+                        stageLabel = if (tel.phase != "IDLE") tel.phase else state.agentProgress.stageLabel,
+                        activeModelName = tel.activeModelName.ifBlank { state.agentProgress.activeModelName }.ifBlank { selectedModelName },
+                        currentIteration = if (tel.currentCycle > 0) tel.currentCycle else state.agentProgress.currentIteration,
+                        maxIterations = if (tel.maxCycles > 0) tel.maxCycles else state.agentProgress.maxIterations,
+                        endlessMode = tel.endlessMode || state.agentProgress.endlessMode,
+                        waveNumber = if (tel.waveNumber > 0) tel.waveNumber else state.agentProgress.waveNumber,
+                        startedAtMs = if (tel.startedAtMs > 0L) tel.startedAtMs else state.agentProgress.startedAtMs,
+                        tokensUsed = if (tel.tokensUsed > 0) tel.tokensUsed else state.agentProgress.tokensUsed,
+                        touchedFilesCount = if (tel.touchedFilesCount > 0) tel.touchedFilesCount else state.agentProgress.touchedFilesCount,
+                        thoughtPreview = tel.currentThoughtPreview.ifBlank { state.agentProgress.currentThoughtPreview }.ifBlank { state.streamingBuffer },
+                        recentFiles = tel.recentFiles.ifEmpty { state.agentProgress.recentFileEvents },
                         onOpenFile = { path -> onOpenProjectFile(state.activeProjectId, path) },
-                        onStop = viewModel::stopGeneration
+                        onStop = viewModel::stopGeneration,
+                        activeAgentName = tel.activeAgentName,
+                        activeToolName = tel.activeToolName,
+                        currentActivity = tel.currentActivity,
+                        nextRecommendedAction = tel.nextRecommendedAction,
+                        lastError = tel.lastError,
+                        completedTasksCount = tel.completedTasksCount,
+                        remainingTasksCount = tel.remainingTasksCount,
+                        failedTasksCount = tel.failedTasksCount,
+                        totalTasksCount = tel.totalTasksCount,
+                        isPaused = tel.isPaused && !tel.isRunning,
+                        onPause = viewModel::pauseAllAgents,
+                        onResume = viewModel::resumeUnfinishedTasks,
+                        tasks = tel.tasks,
+                        timeline = tel.timeline
                     )
                 }
             }

@@ -9,15 +9,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
 private val DevOSDarkColorScheme = darkColorScheme(
-    primary = EmeraldPrimary,
-    onPrimary = GraphiteBg,
-    primaryContainer = EmeraldContainer,
-    onPrimaryContainer = EmeraldPrimary,
+    primary = ElectricBlue,
+    onPrimary = TextPrimary,
+    primaryContainer = ElectricBlueContainer,
+    onPrimaryContainer = CyanAccent,
     secondary = CyanAccent,
     onSecondary = GraphiteBg,
     secondaryContainer = CyanContainer,
     onSecondaryContainer = CyanAccent,
-    tertiary = VioletInfo,
+    tertiary = EmeraldPrimary,
     onTertiary = GraphiteBg,
     background = GraphiteBg,
     onBackground = TextPrimary,

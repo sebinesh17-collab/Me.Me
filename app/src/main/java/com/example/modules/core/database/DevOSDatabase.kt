@@ -40,9 +40,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CloudExecutionLogEntity::class,
         ProjectMemoryProfileEntity::class,
         WorkflowScheduleEntity::class,
-        QueuedPromptEntity::class
+        QueuedPromptEntity::class,
+        ExecutionSessionEntity::class,
+        ExecutionTaskEntity::class,
+        ExecutionCycleLogEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class DevOSDatabase : RoomDatabase() {
@@ -55,6 +58,7 @@ abstract class DevOSDatabase : RoomDatabase() {
     abstract fun workflowDao(): WorkflowDao
     abstract fun memoryAndTelemetryDao(): MemoryAndTelemetryDao
     abstract fun cloudDao(): CloudDao
+    abstract fun executionDao(): ExecutionDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -160,13 +164,98 @@ abstract class DevOSDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `execution_sessions` (
+                        `id` TEXT NOT NULL,
+                        `conversationId` TEXT NOT NULL,
+                        `projectId` TEXT,
+                        `rootRequest` TEXT NOT NULL,
+                        `architectureSummary` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `currentPhase` TEXT NOT NULL,
+                        `currentCycle` INTEGER NOT NULL,
+                        `maxCycles` INTEGER NOT NULL,
+                        `endlessMode` INTEGER NOT NULL,
+                        `activeAgentId` TEXT,
+                        `activeAgentName` TEXT NOT NULL,
+                        `activeModelName` TEXT NOT NULL,
+                        `activeToolName` TEXT,
+                        `lastCycleSummary` TEXT NOT NULL,
+                        `nextRecommendedAction` TEXT NOT NULL,
+                        `lastError` TEXT,
+                        `totalTokensUsed` INTEGER NOT NULL,
+                        `totalCostUsd` REAL NOT NULL,
+                        `verificationPassed` INTEGER NOT NULL,
+                        `finalReport` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `execution_tasks` (
+                        `id` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `parentTaskId` TEXT,
+                        `sequenceOrder` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `assignedAgentId` TEXT NOT NULL,
+                        `assignedAgentName` TEXT NOT NULL,
+                        `dependsOnIdsJson` TEXT NOT NULL,
+                        `targetFilesJson` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        `maxRetries` INTEGER NOT NULL,
+                        `resultSummary` TEXT NOT NULL,
+                        `errorMessage` TEXT,
+                        `verificationNote` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `execution_cycle_logs` (
+                        `id` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `cycleNumber` INTEGER NOT NULL,
+                        `phase` TEXT NOT NULL,
+                        `agentId` TEXT,
+                        `agentName` TEXT NOT NULL,
+                        `modelName` TEXT NOT NULL,
+                        `toolName` TEXT,
+                        `actionSummary` TEXT NOT NULL,
+                        `toolResultSummary` TEXT NOT NULL,
+                        `errorsAndWarnings` TEXT NOT NULL,
+                        `nextRecommendedAction` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_execution_tasks_sessionId ON execution_tasks(sessionId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_execution_cycle_logs_sessionId ON execution_cycle_logs(sessionId)")
+            }
+        }
+
         fun build(context: Context): DevOSDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 DevOSDatabase::class.java,
                 "devos_workstation.db"
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
         }
 

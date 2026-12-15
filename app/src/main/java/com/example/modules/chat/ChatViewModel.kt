@@ -22,6 +22,7 @@ import com.example.modules.core.database.ProjectMemoryProfileEntity
 import com.example.modules.core.database.QueuedPromptEntity
 import com.example.modules.core.database.UserSettingsEntity
 import com.example.modules.core.database.WorkflowEntity
+import com.example.modules.engine.LiveExecutionTelemetry
 import com.example.modules.memory.MemoryAndKnowledgeRepository
 import com.example.modules.modelrouter.ChatMode
 import com.example.modules.modelrouter.ModelRouter
@@ -67,8 +68,10 @@ data class ChatUiState(
     val queuedPrompts: List<QueuedPromptEntity> = emptyList(),
     val pendingResearchPaths: List<String> = emptyList(),
     val isSyncingModels: String? = null,
+    val workflowNamesUnused: Boolean = false,
     val workflows: List<WorkflowEntity> = emptyList(),
     val cloudWorkspaces: List<CloudWorkspaceEntity> = emptyList(),
+    val executionTelemetry: LiveExecutionTelemetry = LiveExecutionTelemetry(),
     val toolActivityLabel: String? = null,
     val statusBanner: String? = null
 )
@@ -121,9 +124,10 @@ class ChatViewModel(
         container.database.chatDao().observeQueuedPrompts(),
         _endlessMode,
         _pendingResearchPaths,
-        _isSyncingModels
-    ) { queued, endless, resPaths, syncing ->
-        QueueMeta(queued, endless, resPaths, syncing)
+        _isSyncingModels,
+        container.executionMonitor.telemetry
+    ) { queued, endless, resPaths, syncing, execTelemetry ->
+        QueueMeta(queued, endless, resPaths, syncing, execTelemetry)
     }
 
     val uiState: StateFlow<ChatUiState> = combine(
@@ -204,7 +208,8 @@ class ChatViewModel(
             queuedPrompts = qMeta.queuedPrompts,
             endlessMode = qMeta.endlessMode,
             pendingResearchPaths = qMeta.researchPaths,
-            isSyncingModels = qMeta.syncingProviderId
+            isSyncingModels = qMeta.syncingProviderId,
+            executionTelemetry = qMeta.execTelemetry
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatUiState())
 
@@ -220,7 +225,8 @@ class ChatViewModel(
         val queuedPrompts: List<QueuedPromptEntity>,
         val endlessMode: Boolean,
         val researchPaths: List<String>,
-        val syncingProviderId: String?
+        val syncingProviderId: String?,
+        val execTelemetry: LiveExecutionTelemetry
     )
 
     init {
@@ -417,6 +423,9 @@ class ChatViewModel(
     fun pauseAllAgents() {
         viewModelScope.launch {
             container.agentOrchestrator.pauseAll()
+            container.executionMonitor.telemetry.value.sessionId?.let { sid ->
+                container.executionStateManager.pauseSession(sid, "Paused by user")
+            }
             AgentExecutionService.stop(container.context)
             _statusBanner.value = "Paused all running tasks."
         }
@@ -426,11 +435,34 @@ class ChatViewModel(
         AgentExecutionService.startFromForeground(container.context, "Resuming unfinished tasks")
         viewModelScope.launch {
             val count = container.agentOrchestrator.resumeSafeTasks()
-            _statusBanner.value = "Resumed $count unfinished task(s)."
+            val recoverable = container.executionStateManager.getLatestRecoverableSessions()
+            recoverable.firstOrNull()?.let { sess ->
+                activeGenerationJob?.cancel()
+                activeGenerationJob = viewModelScope.launch {
+                    _isStreaming.value = true
+                    try {
+                        container.autonomousExecutionEngine.resumeInterruptedSession(
+                            sessionId = sess.id,
+                            onProgress = { p -> _agentProgress.value = p },
+                            onStreamingDelta = { d -> _streamingBuffer.value = d }
+                        )
+                    } finally {
+                        _isStreaming.value = false
+                        _streamingBuffer.value = ""
+                        AgentExecutionService.stop(container.context)
+                    }
+                }
+            }
+            _statusBanner.value = "Resumed $count agent task(s) & ${recoverable.size} execution session(s)."
         }
     }
 
     fun continueLastInterruptedTask() {
+        val hasRecoverable = container.executionMonitor.telemetry.value.isPaused
+        if (hasRecoverable) {
+            resumeUnfinishedTasks()
+            return
+        }
         resumeUnfinishedTasks()
         sendMessage("Continue executing any unfinished or paused development tasks on the active project, run diagnostics, and report completion.")
     }
@@ -611,6 +643,10 @@ class ChatViewModel(
         _toolActivity.value = null
         viewModelScope.launch {
             container.agentOrchestrator.pauseAll()
+            container.executionMonitor.telemetry.value.sessionId?.let { sid ->
+                container.executionStateManager.pauseSession(sid, "Stopped by owner")
+                container.executionMonitor.update { it.copy(isRunning = false, isPaused = true, currentActivity = "Paused by owner") }
+            }
             val pending = container.database.chatDao().getPendingQueuedPromptsOnce()
             pending.filter { it.status == "RUNNING" }.forEach { q ->
                 container.database.chatDao().upsertQueuedPrompt(
@@ -706,13 +742,17 @@ class ChatViewModel(
                 if (_endlessMode.value) "Endless Agent Loop (∞)" else "Chat Agent Loop (${_maxAgentSteps.value} steps)"
             )
             try {
-                container.autonomousChatAgentLoop.runLoop(
+                val userReq = history.lastOrNull { it.role == "USER" }?.content
+                    ?: promptMessages.lastOrNull { it.role == "user" }?.content
+                    ?: conv.title
+                container.autonomousExecutionEngine.startNewExecution(
                     conversation = conv,
+                    userRequest = userReq,
                     provider = decision.provider,
                     model = decision.model,
+                    projectId = activeProj?.id ?: conv.projectId,
                     initialPromptMessages = promptMessages,
-                    activeProjectName = activeProj?.name,
-                    maxIterations = _maxAgentSteps.value,
+                    maxCycles = _maxAgentSteps.value,
                     endlessMode = _endlessMode.value,
                     requestApproval = { approval ->
                         val deferred = CompletableDeferred<Boolean>()

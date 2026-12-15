@@ -183,10 +183,14 @@ class AgentExecutionService : Service() {
                 val res = container.resourcePolicyEngine.refreshTelemetry()
                 val unfinished = container.database.agentDao().getUnfinishedTasks()
                 val pendingQueue = container.database.chatDao().getPendingQueuedPromptsOnce()
+                val recoverableSessions = container.database.executionDao().getRecoverableSessionsOnce()
+                val activeExecRunning = container.executionMonitor.telemetry.value.isRunning
                 val runningCount = unfinished.count { it.status == "RUNNING" } +
-                    pendingQueue.count { it.status == "RUNNING" }
+                    pendingQueue.count { it.status == "RUNNING" } +
+                    (if (activeExecRunning) 1 else 0)
                 val queuedCount = unfinished.count { it.status == "QUEUED" } +
-                    pendingQueue.count { it.status == "QUEUED" }
+                    pendingQueue.count { it.status == "QUEUED" } +
+                    recoverableSessions.count { it.status == "ACTIVE" || it.status == "PAUSED" }
 
                 if (res.concurrencyCap == 0 && runningCount > 0) {
                     container.agentOrchestrator.pauseAll()
@@ -197,7 +201,7 @@ class AgentExecutionService : Service() {
                 }
                 if (queuedCount > 0 && runningCount == 0 && !container.agentOrchestrator.isEmergencyStopped.value) {
                     container.agentOrchestrator.resumeSafeTasks()
-                    if (pendingQueue.any { it.status == "QUEUED" }) {
+                    if (pendingQueue.any { it.status == "QUEUED" } || recoverableSessions.isNotEmpty()) {
                         val settings = container.database.settingsDao().getSettingsOnce()
                         AgentBackgroundWorker.enqueueQueuedRecovery(
                             context = applicationContext,
@@ -219,8 +223,11 @@ class AgentExecutionService : Service() {
                 delay(4_000L)
                 val updatedUnfinished = container.database.agentDao().getUnfinishedTasks()
                 val updatedQueue = container.database.chatDao().getPendingQueuedPromptsOnce()
+                val updatedSessions = container.database.executionDao().getRecoverableSessionsOnce()
                 if (updatedUnfinished.none { it.status == "RUNNING" || it.status == "QUEUED" } &&
-                    updatedQueue.none { it.status == "RUNNING" || it.status == "QUEUED" }
+                    updatedQueue.none { it.status == "RUNNING" || it.status == "QUEUED" } &&
+                    updatedSessions.none { it.status == "ACTIVE" } &&
+                    !container.executionMonitor.telemetry.value.isRunning
                 ) {
                     break
                 }
@@ -351,8 +358,22 @@ class TaskRecoveryWorker(
             )
         }
 
-        if (unfinished.isNotEmpty() || pendingPrompts.isNotEmpty()) {
-            if (queuedTasks.isNotEmpty() || pendingPrompts.isNotEmpty()) {
+        // Recover any interrupted autonomous execution sessions (ExecutionSessionEntity + ExecutionTaskEntity)
+        val recoverableSessions = container.executionStateManager.getLatestRecoverableSessions()
+        recoverableSessions.forEach { sess ->
+            container.executionStateManager.taskQueue.requeueInterruptedTasks(sess.id)
+            if (sess.status == "ACTIVE") {
+                container.executionStateManager.updateSession(
+                    sess.copy(
+                        status = "PAUSED",
+                        lastCycleSummary = "Recovered at cycle ${sess.currentCycle} after restart/reboot"
+                    )
+                )
+            }
+        }
+
+        if (unfinished.isNotEmpty() || pendingPrompts.isNotEmpty() || recoverableSessions.isNotEmpty()) {
+            if (queuedTasks.isNotEmpty() || pendingPrompts.isNotEmpty() || recoverableSessions.isNotEmpty()) {
                 AgentBackgroundWorker.enqueueQueuedRecovery(
                     context = applicationContext,
                     requireNetwork = false,
@@ -364,15 +385,15 @@ class TaskRecoveryWorker(
                     id = UUID.randomUUID().toString(),
                     category = "SYSTEM",
                     title = "24/7 Task Recovery",
-                    message = "${unfinished.size} agent task(s) & ${pendingPrompts.size} queued coding prompt(s) auto-resumed.",
+                    message = "${unfinished.size} agent task(s), ${pendingPrompts.size} prompt(s), & ${recoverableSessions.size} execution session(s) auto-recovered.",
                     requiresAction = false
                 )
             )
             BackgroundEngineMonitor.update {
                 it.copy(
-                    workerStatus = "Recovered ${unfinished.size} task(s), ${pendingPrompts.size} queued prompt(s)",
+                    workerStatus = "Recovered ${unfinished.size} task(s), ${pendingPrompts.size} prompt(s), ${recoverableSessions.size} session(s)",
                     lastRecoveryAt = System.currentTimeMillis(),
-                    queuedPromptsCount = pendingPrompts.size
+                    queuedPromptsCount = pendingPrompts.size + recoverableSessions.size
                 )
             }
         } else {
@@ -431,6 +452,13 @@ class AgentBackgroundWorker(
             }
 
             val resumed = container.agentOrchestrator.resumeSafeTasks()
+            val recoverableSessions = container.executionStateManager.getLatestRecoverableSessions()
+            for (sess in recoverableSessions) {
+                if (container.agentOrchestrator.isEmergencyStopped.value) break
+                runCatching {
+                    container.autonomousExecutionEngine.resumeInterruptedSession(sess.id)
+                }
+            }
             val pendingPrompts = chatDao.getPendingQueuedPromptsOnce()
             var completedQueueCount = 0
 
@@ -558,12 +586,13 @@ class AgentBackgroundWorker(
 
                 var loopErr: String? = null
                 runCatching {
-                    container.autonomousChatAgentLoop.runLoop(
+                    container.autonomousExecutionEngine.startNewExecution(
                         conversation = conversation,
+                        userRequest = fullUserPrompt,
                         provider = prov,
                         model = mod,
+                        projectId = activeProj?.id ?: conversation.projectId,
                         initialPromptMessages = promptMessages,
-                        activeProjectName = activeProj?.name,
                         endlessMode = item.endlessMode,
                         onIterationCheckpoint = { iter, summary ->
                             val latest = chatDao.getQueuedPrompt(item.id) ?: item
@@ -576,7 +605,7 @@ class AgentBackgroundWorker(
                                 )
                             )
                             BackgroundEngineMonitor.update {
-                                it.copy(workerStatus = "24/7 Run · ${item.title} (Step $iter)")
+                                it.copy(workerStatus = "24/7 Run · ${item.title} (Cycle $iter)")
                             }
                         },
                         onProgress = { progress ->

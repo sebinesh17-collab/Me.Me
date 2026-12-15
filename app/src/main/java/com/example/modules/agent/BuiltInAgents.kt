@@ -48,7 +48,7 @@ object BuiltInAgents {
             filePermissions = "WORKSPACE_WRITE",
             approvalPolicy = "REQUIRE_FOR_WRITE",
             priority = 9,
-            tools = listOf("list_files", "read_file", "write_file", "patch_file", "search_code", "run_diagnostics", "query_memory", "git_status")
+            tools = listOf("list_files", "read_file", "read_files_batch", "write_file", "batch_write_files", "patch_file", "search_code", "run_diagnostics", "query_memory", "git_status", "build_and_verify_app")
         ),
         agent(
             id = "agent_frontend",
@@ -125,7 +125,7 @@ object BuiltInAgents {
             filePermissions = "WORKSPACE_WRITE",
             approvalPolicy = "REQUIRE_FOR_WRITE",
             priority = 9,
-            tools = listOf("list_files", "read_file", "patch_file", "search_code", "run_diagnostics", "git_diff", "cloud_logs")
+            tools = listOf("list_files", "read_file", "write_file", "patch_file", "search_code", "run_diagnostics", "git_diff", "cloud_logs")
         ),
         agent(
             id = "agent_security",
@@ -211,7 +211,7 @@ object BuiltInAgents {
         agent("agent_data_analyst", "Data Analyst", "Analysis", "Inspects JSON, SQLite schemas, logs, and usage telemetry.", "Summarize metrics accurately without fabricating charts or numbers.", "READ_ONLY", "AUTO_SAFE", 6),
         agent("agent_memory", "Memory Manager", "Memory & KB", "Indexes, compresses, and retrieves scoped memory progressively.", "Store high-signal facts and avoid loading entire memory tables into RAM.", "WORKSPACE_WRITE", "AUTO_SAFE", 6),
         agent("agent_workflow", "Workflow Designer", "Automation", "Constructs and validates node-based automation workflows.", "Ensure every workflow graph has valid Start/End paths and error handlers.", "WORKSPACE_WRITE", "REQUIRE_FOR_WRITE", 7),
-        agent("agent_uiux", "UI/UX Agent", "Interface Design", "Crafts compact, adaptive, accessible mobile developer interfaces.", "Enforce 48dp touch targets, adaptive WindowSizeClass, and zero clutter.", "WORKSPACE_WRITE", "REQUIRE_FOR_WRITE", 7)
+        agent("agent_uiux", "UI/UX Designer Agent", "Interface Design", "Crafts compact, adaptive, accessible mobile developer interfaces.", "Enforce 48dp touch targets, adaptive WindowSizeClass, and zero clutter.", "WORKSPACE_WRITE", "AUTO_SAFE", 8, listOf("list_files", "read_file", "write_file", "patch_file", "search_code", "run_diagnostics"))
     )
 
     private fun agent(
@@ -234,6 +234,8 @@ object BuiltInAgents {
         allowedToolsJson = tools.joinToString(prefix = "[", postfix = "]") { "\"${it.replace("\"", "\\\"")}\"" },
         filePermissions = filePermissions,
         approvalPolicy = approvalPolicy,
-        priority = priority
+        priority = priority,
+        maxTokens = 8192
     )
 }
+

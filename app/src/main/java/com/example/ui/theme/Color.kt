@@ -2,19 +2,21 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Deep IDE Obsidian & Slate Surfaces
-val GraphiteBg = Color(0xFF070A0F)
-val SurfaceDark = Color(0xFF0D1117)
-val SurfaceElevated = Color(0xFF131922)
-val SurfaceHighest = Color(0xFF1B2330)
-val BorderSubtle = Color(0xFF212B3B)
-val BorderFocus = Color(0xFF33445E)
+// Deep IDE Obsidian & Charcoal Surfaces
+val GraphiteBg = Color(0xFF05070B)
+val SurfaceDark = Color(0xFF0B0F17)
+val SurfaceElevated = Color(0xFF111827)
+val SurfaceHighest = Color(0xFF1B2332)
+val BorderSubtle = Color(0xFF1E293B)
+val BorderFocus = Color(0xFF3B4D6B)
 
-// Crisp Emerald & Electric Cyan IDE Accents
+// Electric Blue, Subtle Cyan & Emerald IDE Accents
+val ElectricBlue = Color(0xFF3B82F6)
+val ElectricBlueContainer = Color(0xFF0E1E38)
 val EmeraldPrimary = Color(0xFF10B981)
 val EmeraldDim = Color(0xFF059669)
 val EmeraldContainer = Color(0xFF092A22)
-val CyanAccent = Color(0xFF38BDF8)
+val CyanAccent = Color(0xFF22D3EE)
 val CyanContainer = Color(0xFF0B2538)
 
 // Semantic Status Colors

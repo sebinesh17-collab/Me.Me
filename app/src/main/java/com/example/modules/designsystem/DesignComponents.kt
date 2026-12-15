@@ -47,9 +47,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.modules.core.database.ExecutionCycleLogEntity
+import com.example.modules.core.database.ExecutionTaskEntity
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanAccent
+import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
 
@@ -351,48 +361,101 @@ fun LiveAIStudioConsoleCard(
     recentFiles: List<String>,
     onOpenFile: (String) -> Unit,
     onStop: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeAgentName: String = "Project Manager Agent",
+    activeToolName: String? = null,
+    currentActivity: String = "",
+    nextRecommendedAction: String = "",
+    lastError: String? = null,
+    completedTasksCount: Int = 0,
+    remainingTasksCount: Int = 0,
+    failedTasksCount: Int = 0,
+    totalTasksCount: Int = 0,
+    isPaused: Boolean = false,
+    onPause: (() -> Unit)? = null,
+    onResume: (() -> Unit)? = null,
+    tasks: List<ExecutionTaskEntity> = emptyList(),
+    timeline: List<ExecutionCycleLogEntity> = emptyList()
 ) {
-    val stages = listOf("PLAN", "READ", "CODE", "TEST", "VERIFY")
-    val activeIdx = stages.indexOfFirst { stageLabel.contains(it, ignoreCase = true) }.let {
-        if (it >= 0) it else 2
+    val stages = listOf("ARCHITECT", "EXECUTE", "TEST", "VERIFY", "REPORT")
+    val activeIdx = when {
+        stageLabel.contains("DECOMPOSE", true) || stageLabel.contains("ARCHITECT", true) || stageLabel.contains("PLAN", true) -> 0
+        stageLabel.contains("TEST", true) -> 2
+        stageLabel.contains("VERIFY", true) -> 3
+        stageLabel.contains("REPORT", true) -> 4
+        else -> 1
     }
     val elapsedSec = if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L).coerceAtLeast(0L) else 0L
     val elapsedStr = "%02d:%02d".format(elapsedSec / 60L, elapsedSec % 60L)
+    var timelineExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, EmeraldPrimary.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+            .border(
+                1.dp,
+                if (isPaused) AmberWarn.copy(alpha = 0.65f) else ElectricBlue.copy(alpha = 0.65f),
+                RoundedCornerShape(10.dp)
+            )
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Header Row: Cycle + Agent + Model + Timer + Pause/Resume/Stop
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 StatusPill(
-                    label = if (endlessMode) "∞ ENDLESS · W$waveNumber" else "STEP $currentIteration/$maxIterations",
-                    color = EmeraldPrimary,
+                    label = when {
+                        isPaused -> "PAUSED · C$currentIteration"
+                        endlessMode -> "∞ CYCLE $currentIteration"
+                        else -> "CYCLE $currentIteration/$maxIterations"
+                    },
+                    color = if (isPaused) AmberWarn else ElectricBlue,
                     showDot = true
                 )
+                StatusPill(label = activeAgentName, color = EmeraldPrimary, showDot = false)
                 if (activeModelName.isNotBlank()) {
                     StatusPill(label = activeModelName, color = CyanAccent, showDot = false)
                 }
+                if (!activeToolName.isNullOrBlank()) {
+                    StatusPill(label = activeToolName, color = AmberWarn, showDot = false)
+                }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = elapsedStr,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (isPaused && onResume != null) {
+                    TextButton(
+                        onClick = onResume,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("live_console_resume_button")
+                    ) {
+                        Text("RESUME", style = MaterialTheme.typography.labelSmall, color = EmeraldPrimary)
+                    }
+                } else if (!isPaused && onPause != null) {
+                    TextButton(
+                        onClick = onPause,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("live_console_pause_button")
+                    ) {
+                        Text("PAUSE", style = MaterialTheme.typography.labelSmall, color = AmberWarn)
+                    }
+                }
                 TextButton(
                     onClick = onStop,
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     modifier = Modifier.testTag("live_console_stop_button")
                 ) {
                     Text("STOP", style = MaterialTheme.typography.labelSmall, color = CoralError)
@@ -409,7 +472,7 @@ fun LiveAIStudioConsoleCard(
                 val isDone = idx < activeIdx
                 val isCurrent = idx == activeIdx
                 val chipColor = when {
-                    isCurrent -> EmeraldPrimary
+                    isCurrent -> ElectricBlue
                     isDone -> CyanAccent
                     else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
                 }
@@ -436,6 +499,62 @@ fun LiveAIStudioConsoleCard(
             }
         }
 
+        // Live Task Progress + Current Activity + Next Action
+        if (totalTasksCount > 0 || currentActivity.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = currentActivity.ifBlank { "Executing autonomous workflow..." },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (totalTasksCount > 0) {
+                    Spacer(Modifier.width(8.dp))
+                    StatusPill(
+                        label = "Tasks $completedTasksCount/$totalTasksCount · $remainingTasksCount left" +
+                            if (failedTasksCount > 0) " · $failedTasksCount err" else "",
+                        color = if (failedTasksCount > 0) CoralError else EmeraldPrimary,
+                        showDot = false
+                    )
+                }
+            }
+        }
+
+        if (nextRecommendedAction.isNotBlank()) {
+            Text(
+                text = "Next: $nextRecommendedAction",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
+                color = CyanAccent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (!lastError.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(CoralError.copy(alpha = 0.12f))
+                    .border(1.dp, CoralError.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = "Recovery / Warning: ${lastError.take(180)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CoralError,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
         if (thoughtPreview.isNotBlank()) {
             Box(
                 modifier = Modifier
@@ -449,7 +568,7 @@ fun LiveAIStudioConsoleCard(
                     text = thoughtPreview.trim().takeLast(320),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, lineHeight = 15.sp),
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 5,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -485,12 +604,99 @@ fun LiveAIStudioConsoleCard(
             }
         }
 
+        // Collapsible Real-Time Execution Timeline & Task Queue Drawer
+        if (tasks.isNotEmpty() || timeline.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { timelineExpanded = !timelineExpanded }
+                    .padding(vertical = 2.dp)
+                    .testTag("live_console_timeline_toggle"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Execution Timeline (${timeline.size} cycles · ${tasks.size} tasks)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ElectricBlue
+                )
+                Icon(
+                    imageVector = if (timelineExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    contentDescription = "Toggle Execution Timeline",
+                    tint = ElectricBlue,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = timelineExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (tasks.isNotEmpty()) {
+                        Text(
+                            text = "TASK QUEUE",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        tasks.take(8).forEach { task ->
+                            val statusColor = when (task.status) {
+                                "COMPLETED" -> EmeraldPrimary
+                                "RUNNING" -> ElectricBlue
+                                "FAILED" -> CoralError
+                                "PAUSED" -> AmberWarn
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "#${task.sequenceOrder + 1} ${task.title}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                StatusPill(label = task.status, color = statusColor, showDot = false)
+                            }
+                        }
+                    }
+                    if (timeline.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        Text(
+                            text = "RECENT CYCLES",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        timeline.takeLast(6).forEach { cyc ->
+                            Text(
+                                text = "C${cyc.cycleNumber} [${cyc.status}] ${cyc.agentName}: ${cyc.actionSummary.take(90)}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono, fontSize = 11.sp),
+                                color = if (cyc.status == "ERROR" || cyc.status == "RECOVERING") AmberWarn else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Step #$currentIteration · $touchedFilesCount file(s) written",
+                text = "Cycle #$currentIteration (W$waveNumber) · $touchedFilesCount file(s) written",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -502,4 +708,5 @@ fun LiveAIStudioConsoleCard(
         }
     }
 }
+
 

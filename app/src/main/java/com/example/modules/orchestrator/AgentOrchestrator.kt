@@ -71,9 +71,15 @@ class AgentOrchestrator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val recentTaskSignatures = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var toolExecutionManager: com.example.modules.engine.ToolExecutionManager? = null
 
     private val _isEmergencyStopped = MutableStateFlow(false)
     val isEmergencyStopped: StateFlow<Boolean> = _isEmergencyStopped.asStateFlow()
+
+    fun attachToolExecutionManager(manager: com.example.modules.engine.ToolExecutionManager) {
+        toolExecutionManager = manager
+    }
 
     fun observeAgents(): Flow<List<AgentEntity>> = agentDao.observeAgents()
     fun observeTeams(): Flow<List<AgentTeamEntity>> = agentDao.observeTeams()
@@ -511,11 +517,12 @@ class AgentOrchestrator(
 
             val timeBudgetMs = agent.timeLimitSeconds.coerceIn(15, 900) * 1000L
             val resultText: String = if (chain.isNotEmpty()) {
-                val prompt = listOf(
+                val prompt = mutableListOf(
                     ChatPromptMessage(
                         role = "system",
                         content = "You are ${agent.name} (${agent.role}). ${agent.instructions}\n" +
-                            "File Permissions: ${agent.filePermissions} | Approval Policy: ${agent.approvalPolicy}."
+                            "File Permissions: ${agent.filePermissions} | Approval Policy: ${agent.approvalPolicy}.\n" +
+                            "To inspect or edit workspace files, emit native function calls or ```tool_call\n{\"tool\": \"...\", \"args\": {...}}\n``` blocks."
                     ),
                     ChatPromptMessage(
                         role = "user",
@@ -523,7 +530,12 @@ class AgentOrchestrator(
                     )
                 )
                 val out = withTimeoutOrNull(timeBudgetMs) {
-                    executeWithFallbackChain(chain, prompt, agent.maxTokens)
+                    val toolMgr = toolExecutionManager
+                    if (toolMgr == null) {
+                        executeWithFallbackChain(chain, prompt, agent.maxTokens)
+                    } else {
+                        executeAgentToolLoop(chain, agent, current.id, prompt, toolMgr)
+                    }
                 } ?: error("Agent time budget exceeded (${agent.timeLimitSeconds}s)")
                 out
             } else {
@@ -643,6 +655,105 @@ class AgentOrchestrator(
             log("WARN", "model-failover", "Provider ${provider.name} failed ($lastErr); trying next fallback...")
         }
         throw IllegalStateException(lastErr)
+    }
+
+    private suspend fun executeAgentToolLoop(
+        chain: List<RoutingDecision>,
+        agent: AgentEntity,
+        taskId: String,
+        messages: MutableList<ChatPromptMessage>,
+        toolMgr: com.example.modules.engine.ToolExecutionManager
+    ): String {
+        val toolSpecs = toolMgr.defaultProviderTools()
+        val traceLog = StringBuilder()
+        var lastText = ""
+
+        for (turn in 1..6) {
+            if (_isEmergencyStopped.value) break
+            var turnText = ""
+            var nativeCalls = emptyList<com.example.modules.aiprovider.NativeToolCall>()
+            var lastErr: String? = null
+
+            for (decision in chain) {
+                val provider = decision.provider ?: continue
+                val model = decision.model ?: continue
+                val sb = StringBuilder()
+                var streamErr: String? = null
+                var pTokens = 0
+                var cTokens = 0
+                var latency = 0L
+
+                aiClient.streamCompletion(
+                    provider = provider,
+                    model = model,
+                    messages = messages,
+                    maxTokens = agent.maxTokens.coerceAtLeast(8192),
+                    tools = if (provider.supportsTools && model.supportsTools) toolSpecs else emptyList()
+                ).collect { chunk ->
+                    when (chunk) {
+                        is StreamChunk.Delta -> sb.append(chunk.text)
+                        is StreamChunk.Completed -> {
+                            if (sb.isEmpty() && chunk.fullText.isNotEmpty()) sb.append(chunk.fullText)
+                            pTokens = chunk.promptTokens
+                            cTokens = chunk.completionTokens
+                            latency = chunk.latencyMs
+                            nativeCalls = chunk.nativeToolCalls
+                        }
+                        is StreamChunk.Error -> streamErr = chunk.message
+                    }
+                }
+                val cost = (pTokens / 1000.0) * model.inputCostPer1kUsd + (cTokens / 1000.0) * model.outputCostPer1kUsd
+                providerDao.insertUsage(
+                    APIUsageEntity(
+                        id = UUID.randomUUID().toString(),
+                        providerId = provider.id,
+                        modelId = model.id,
+                        promptTokens = pTokens,
+                        completionTokens = cTokens,
+                        estimatedCostUsd = cost,
+                        latencyMs = latency,
+                        success = streamErr == null || sb.isNotEmpty() || nativeCalls.isNotEmpty(),
+                        errorMessage = streamErr
+                    )
+                )
+                if (sb.isNotEmpty() || nativeCalls.isNotEmpty()) {
+                    turnText = sb.toString()
+                    break
+                }
+                lastErr = streamErr
+            }
+
+            if (turnText.isBlank() && nativeCalls.isEmpty()) {
+                if (lastText.isNotBlank()) return lastText
+                throw IllegalStateException(lastErr ?: "No providers succeeded")
+            }
+
+            val parsed = toolMgr.extractAllToolCalls(turnText, nativeCalls)
+            if (parsed.narrativeText.isNotBlank()) {
+                lastText = parsed.narrativeText
+            }
+            if (parsed.calls.isEmpty()) {
+                return if (traceLog.isNotEmpty()) {
+                    "${lastText.ifBlank { turnText }}\n\n[Executed Tools]\n$traceLog"
+                } else {
+                    lastText.ifBlank { turnText }
+                }
+            }
+
+            val obs = StringBuilder()
+            for (call in parsed.calls) {
+                val outcome = toolMgr.executeWithGuards(agent = agent, call = call, taskId = taskId)
+                val line = "${call.tool}(${outcome.argsSummary}) -> ${if (outcome.success) "SUCCESS" else "ERROR"}"
+                traceLog.append("• ").append(line).append("\n")
+                obs.append("[$line]\n${outcome.output.take(2500)}\n\n")
+            }
+            messages.add(ChatPromptMessage("assistant", turnText.ifBlank { "[Executed ${parsed.calls.size} tool(s)]" }))
+            messages.add(ChatPromptMessage("user", "Tool Results (Turn $turn):\n$obs\nContinue or summarize final verified result."))
+        }
+
+        return if (traceLog.isNotEmpty()) {
+            "${lastText.ifBlank { "Completed multi-turn agent task." }}\n\n[Executed Tools]\n$traceLog"
+        } else lastText
     }
 
     private fun redactSecrets(text: String): String {

@@ -1203,7 +1203,8 @@ class AutonomousChatAgentLoop(
     private val toolExecutor: ChatToolExecutor,
     private val modelRouter: ModelRouter = ModelRouter(),
     private val settingsDao: SettingsDao? = null,
-    private val projectManager: ProjectWorkspaceManager? = null
+    private val projectManager: ProjectWorkspaceManager? = null,
+    private val executionEngine: com.example.modules.engine.AutonomousExecutionEngine? = null
 ) {
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
@@ -1365,14 +1366,24 @@ class AutonomousChatAgentLoop(
             var promptTokens = 0
             var completionTokens = 0
             var latencyMs = 0L
+            var nativeCalls = emptyList<com.example.modules.aiprovider.NativeToolCall>()
+
+            val toolSpecs = executionEngine?.toolExecutionManager?.defaultProviderTools().orEmpty()
 
             for ((candProv, candMod) in chain.distinctBy { "${it.first.id}:${it.second.id}" }) {
                 sb.clear()
                 streamErr = null
+                nativeCalls = emptyList()
                 usedProvider = candProv
                 usedModel = candMod
 
-                aiClient.streamCompletion(candProv, candMod, workingMessages).collect { chunk ->
+                aiClient.streamCompletion(
+                    provider = candProv,
+                    model = candMod,
+                    messages = workingMessages,
+                    maxTokens = maxOf(8192, candProv.defaultMaxTokens),
+                    tools = if (candProv.supportsTools && candMod.supportsTools) toolSpecs else emptyList()
+                ).collect { chunk ->
                     when (chunk) {
                         is StreamChunk.Delta -> {
                             sb.append(chunk.text)
@@ -1406,6 +1417,7 @@ class AutonomousChatAgentLoop(
                             promptTokens = chunk.promptTokens
                             completionTokens = chunk.completionTokens
                             latencyMs = chunk.latencyMs
+                            nativeCalls = chunk.nativeToolCalls
                         }
                         is StreamChunk.Error -> {
                             streamErr = chunk.message
@@ -1427,19 +1439,19 @@ class AutonomousChatAgentLoop(
                         completionTokens = completionTokens,
                         estimatedCostUsd = iterCost,
                         latencyMs = latencyMs,
-                        success = streamErr == null || sb.isNotEmpty(),
+                        success = streamErr == null || sb.isNotEmpty() || nativeCalls.isNotEmpty(),
                         errorMessage = streamErr
                     )
                 )
 
-                if (sb.isNotEmpty()) break
+                if (sb.isNotEmpty() || nativeCalls.isNotEmpty()) break
             }
 
             val rawReply = sb.toString()
             val stepCost = (promptTokens / 1000.0) * usedModel.inputCostPer1kUsd +
                 (completionTokens / 1000.0) * usedModel.outputCostPer1kUsd
 
-            if (streamErr != null && rawReply.isBlank()) {
+            if (streamErr != null && rawReply.isBlank() && nativeCalls.isEmpty()) {
                 chatDao.upsertMessage(
                     MessageEntity(
                         id = UUID.randomUUID().toString(),
@@ -1453,7 +1465,9 @@ class AutonomousChatAgentLoop(
                 break
             }
 
-            val (narrativeText, parsedCalls) = ToolCallParser.extractCalls(rawReply)
+            val normalized = executionEngine?.toolExecutionManager?.extractAllToolCalls(rawReply, nativeCalls)
+            val narrativeText = normalized?.narrativeText ?: ToolCallParser.extractCalls(rawReply).first
+            val parsedCalls = normalized?.calls ?: ToolCallParser.extractCalls(rawReply).second
 
             if (parsedCalls.isEmpty()) {
                 lastCompletedStep = iteration
